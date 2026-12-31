@@ -653,4 +653,182 @@ mod tests {
         assert_eq!(rc, SUB_ORTHOROUTE_OK);
         assert_eq!(certified, 0);
     }
+
+    fn concealed_layer_crossing_bytes() -> Vec<u8> {
+        let mut diagram = sub_orthoroute_core::RoutedDiagram {
+            flags: 0,
+            route_mode: RouteMode::BusRail,
+            layer_count: 2,
+            tile_size_m: 1.0,
+            target_aspect_ratio: 0.0,
+            bounds_w: 32,
+            bounds_h: 32,
+            crossing_count: 1,
+            nodes: vec![
+                PlacedNode {
+                    id: 0,
+                    parent_id: u32::MAX,
+                    x: 0,
+                    y: 0,
+                    w: 8,
+                    h: 6,
+                    kind: 0,
+                    rank_score: 0,
+                },
+                PlacedNode {
+                    id: 1,
+                    parent_id: u32::MAX,
+                    x: 20,
+                    y: 0,
+                    w: 8,
+                    h: 6,
+                    kind: 0,
+                    rank_score: 0,
+                },
+                PlacedNode {
+                    id: 2,
+                    parent_id: u32::MAX,
+                    x: 10,
+                    y: -20,
+                    w: 8,
+                    h: 6,
+                    kind: 0,
+                    rank_score: 0,
+                },
+                PlacedNode {
+                    id: 3,
+                    parent_id: u32::MAX,
+                    x: 10,
+                    y: 22,
+                    w: 8,
+                    h: 6,
+                    kind: 0,
+                    rank_score: 0,
+                },
+            ],
+            ports: vec![
+                PlacedPort {
+                    id: 1,
+                    node_id: 0,
+                    group_id: 1,
+                    side: Side::South,
+                    flags: 1,
+                    offset: 4,
+                    x: 4,
+                    y: 6,
+                },
+                PlacedPort {
+                    id: 2,
+                    node_id: 1,
+                    group_id: 1,
+                    side: Side::South,
+                    flags: 1,
+                    offset: 4,
+                    x: 24,
+                    y: 6,
+                },
+                PlacedPort {
+                    id: 3,
+                    node_id: 2,
+                    group_id: 2,
+                    side: Side::South,
+                    flags: 1,
+                    offset: 4,
+                    x: 14,
+                    y: -14,
+                },
+                PlacedPort {
+                    id: 4,
+                    node_id: 3,
+                    group_id: 2,
+                    side: Side::North,
+                    flags: 1,
+                    offset: 4,
+                    x: 14,
+                    y: 22,
+                },
+            ],
+            nets: vec![
+                RoutedNet {
+                    net_id: 0,
+                    kind: 0,
+                    layer: 1,
+                    seg_start: 0,
+                    seg_count: 3,
+                    port_ids: vec![1, 2],
+                },
+                RoutedNet {
+                    net_id: 1,
+                    kind: 0,
+                    layer: 1,
+                    seg_start: 3,
+                    seg_count: 2,
+                    port_ids: vec![3, 4],
+                },
+            ],
+            segments: vec![
+                WireSegment {
+                    x0: 4,
+                    y0: 6,
+                    x1: 4,
+                    y1: 10,
+                    net_id: 0,
+                    layer: 1,
+                    flags: 0,
+                },
+                WireSegment {
+                    x0: 4,
+                    y0: 10,
+                    x1: 24,
+                    y1: 10,
+                    net_id: 0,
+                    layer: 1,
+                    flags: 0,
+                },
+                WireSegment {
+                    x0: 24,
+                    y0: 10,
+                    x1: 24,
+                    y1: 6,
+                    net_id: 0,
+                    layer: 1,
+                    flags: 0,
+                },
+                WireSegment {
+                    x0: 14,
+                    y0: -14,
+                    x1: 14,
+                    y1: 22,
+                    net_id: 1,
+                    layer: 1,
+                    flags: 0,
+                },
+            ],
+            vias: Vec::new(),
+            cells: Vec::new(),
+            pyramid: TilePyramid {
+                max_zoom: 0,
+                tiles: Vec::new(),
+            },
+        };
+        diagram.segments.push(WireSegment {
+            x0: 14,
+            y0: -14,
+            x1: 14,
+            y1: 22,
+            net_id: 1,
+            layer: 0,
+            flags: 0,
+        });
+        encode_sor1(&diagram).expect("concealed crossing must encode")
+    }
+
+    #[test]
+    fn ffi_verify_rejects_concealed_layer_crossing() {
+        let bytes = concealed_layer_crossing_bytes();
+        let mut certified = 1u8;
+        let rc = unsafe { sub_orthoroute_verify(bytes.as_ptr(), bytes.len(), &mut certified) };
+        assert_eq!(rc, SUB_ORTHOROUTE_OK);
+        assert_eq!(certified, 0);
+    }
 }

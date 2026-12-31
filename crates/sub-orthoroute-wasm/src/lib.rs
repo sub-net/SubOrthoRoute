@@ -319,7 +319,12 @@ fn parse_opts(json: &Json) -> Result<RouteOptions, &'static str> {
         let m = as_u8(v).ok_or("mode")?;
         opts.mode = RouteMode::from_u8(m).map_err(|_| "mode")?;
     }
-    if let Some(v) = obj_get(json, "layers").or_else(|| obj_get(json, "layer_count")) {
+    let layers = obj_get(json, "layers");
+    let layer_count = obj_get(json, "layer_count");
+    if layers.is_some() && layer_count.is_some() {
+        return Err("specify only one of layers or layer_count");
+    }
+    if let Some(v) = layers.or(layer_count) {
         opts.layer_count = as_u8(v).ok_or("layers")?;
     }
     if let Some(v) = obj_get(json, "target_aspect_ratio") {
@@ -517,5 +522,40 @@ mod tests {
                 .unwrap()
         )
         .is_err());
+    }
+
+    #[test]
+    fn rejects_simultaneous_layers_and_layer_count() {
+        assert_eq!(
+            parse_opts(
+                &Parser::new(r#"{"layers":2,"layer_count":"bad"}"#)
+                    .parse()
+                    .unwrap()
+            )
+            .unwrap_err(),
+            "specify only one of layers or layer_count"
+        );
+        assert_eq!(
+            parse_opts(
+                &Parser::new(r#"{"layers":2,"layer_count":256}"#)
+                    .parse()
+                    .unwrap()
+            )
+            .unwrap_err(),
+            "specify only one of layers or layer_count"
+        );
+        assert_eq!(
+            parse_opts(
+                &Parser::new(r#"{"layers":2,"layer_count":4}"#)
+                    .parse()
+                    .unwrap()
+            )
+            .unwrap_err(),
+            "specify only one of layers or layer_count"
+        );
+        let layers_only = parse_opts(&Parser::new(r#"{"layers":2}"#).parse().unwrap()).unwrap();
+        assert_eq!(layers_only.layer_count, 2);
+        let count_only = parse_opts(&Parser::new(r#"{"layer_count":2}"#).parse().unwrap()).unwrap();
+        assert_eq!(count_only.layer_count, 2);
     }
 }

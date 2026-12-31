@@ -2998,3 +2998,210 @@ fn reassigned_owned_segment_fails_certificate() {
     assert_reassigned_own_geometry_fails(&verify_connectivity(&g, &decoded));
     assert_reassigned_own_geometry_fails(&verify_routed_diagram(&decoded));
 }
+
+fn concealed_layer_crossing_diagram() -> RoutedDiagram {
+    let mut d = crossing_diagram();
+    d.layer_count = 2;
+    for s in &mut d.segments {
+        s.layer = 1;
+    }
+    for n in &mut d.nets {
+        n.layer = 1;
+    }
+    let mut dup = d.segments[3];
+    dup.layer = 0;
+    d.segments.push(dup);
+    d.nets[1].seg_count = 2;
+    d
+}
+
+#[test]
+fn lower_layer_duplicate_cannot_conceal_crossing_short() {
+    let g = crossing_graph();
+    let d = concealed_layer_crossing_diagram();
+    assert_shorted(&verify_connectivity(&g, &d));
+    assert_shorted(&verify_routed_diagram(&d));
+
+    let bytes = encode_sor1(&d).expect("concealed crossing must encode");
+    let decoded = decode_sor1(&bytes).expect("concealed crossing SOR1 must decode");
+    assert_shorted(&verify_connectivity(&g, &decoded));
+    assert_shorted(&verify_routed_diagram(&decoded));
+}
+
+fn crossing_grid_128() -> (PortGraph, RoutedDiagram) {
+    let mut segments = Vec::with_capacity(258);
+    for i in 0..128 {
+        segments.push(WireSegment {
+            x0: 0,
+            y0: i,
+            x1: 127,
+            y1: i,
+            net_id: 0,
+            layer: 0,
+            flags: 0,
+        });
+    }
+    for j in 0..128 {
+        segments.push(WireSegment {
+            x0: j,
+            y0: 0,
+            x1: j,
+            y1: 127,
+            net_id: 0,
+            layer: 0,
+            flags: 0,
+        });
+    }
+    segments.push(WireSegment {
+        x0: -2,
+        y0: 0,
+        x1: 0,
+        y1: 0,
+        net_id: 0,
+        layer: 0,
+        flags: 0,
+    });
+    segments.push(WireSegment {
+        x0: 127,
+        y0: 127,
+        x1: 130,
+        y1: 127,
+        net_id: 0,
+        layer: 0,
+        flags: 0,
+    });
+    let g = PortGraph {
+        nodes: vec![
+            NodeSpec {
+                id: 0,
+                parent_id: u32::MAX,
+                width: 8,
+                height: 6,
+                kind: 0,
+                depth_priority: 1,
+            },
+            NodeSpec {
+                id: 1,
+                parent_id: u32::MAX,
+                width: 8,
+                height: 6,
+                kind: 0,
+                depth_priority: 1,
+            },
+        ],
+        ports: vec![
+            PortSpec {
+                id: 1,
+                node_id: 0,
+                side: Side::East,
+                offset: 3,
+                group_id: 1,
+                fixed_order: true,
+            },
+            PortSpec {
+                id: 2,
+                node_id: 1,
+                side: Side::West,
+                offset: 3,
+                group_id: 1,
+                fixed_order: true,
+            },
+        ],
+        nets: vec![NetSpec {
+            id: 0,
+            port_ids: vec![1, 2],
+            kind: 0,
+            preferred_layer: 0,
+        }],
+    };
+    let d = RoutedDiagram {
+        flags: 0,
+        route_mode: RouteMode::BusRail,
+        layer_count: 1,
+        tile_size_m: 1.0,
+        target_aspect_ratio: 0.0,
+        bounds_w: 140,
+        bounds_h: 140,
+        crossing_count: 128 * 128,
+        nodes: vec![
+            PlacedNode {
+                id: 0,
+                parent_id: u32::MAX,
+                x: -10,
+                y: -3,
+                w: 8,
+                h: 6,
+                kind: 0,
+                rank_score: 0,
+            },
+            PlacedNode {
+                id: 1,
+                parent_id: u32::MAX,
+                x: 130,
+                y: 124,
+                w: 8,
+                h: 6,
+                kind: 0,
+                rank_score: 0,
+            },
+        ],
+        ports: vec![
+            PlacedPort {
+                id: 1,
+                node_id: 0,
+                group_id: 1,
+                side: Side::East,
+                flags: 1,
+                offset: 3,
+                x: -2,
+                y: 0,
+            },
+            PlacedPort {
+                id: 2,
+                node_id: 1,
+                group_id: 1,
+                side: Side::West,
+                flags: 1,
+                offset: 3,
+                x: 130,
+                y: 127,
+            },
+        ],
+        nets: vec![RoutedNet {
+            net_id: 0,
+            kind: 0,
+            layer: 0,
+            seg_start: 0,
+            seg_count: 258,
+            port_ids: vec![1, 2],
+        }],
+        segments,
+        vias: Vec::new(),
+        cells: Vec::new(),
+        pyramid: TilePyramid {
+            max_zoom: 0,
+            tiles: Vec::new(),
+        },
+    };
+    (g, d)
+}
+
+#[test]
+fn crossing_grid_128_certifies_quickly_in_debug() {
+    let (g, d) = crossing_grid_128();
+    assert_eq!(d.segments.len(), 258);
+    let t0 = std::time::Instant::now();
+    let cert = verify_connectivity(&g, &d);
+    let elapsed = t0.elapsed();
+    assert!(cert.certified, "{cert:?}");
+    assert!(
+        elapsed.as_millis() < 50,
+        "128x128 crossing grid verify took {elapsed:?} (prior debug time 594 ms)"
+    );
+    let recon = verify_routed_diagram(&d);
+    assert!(recon.certified, "{recon:?}");
+    let bytes = encode_sor1(&d).expect("128x128 crossing grid must encode");
+    let decoded = decode_sor1(&bytes).expect("128x128 crossing grid must decode");
+    assert!(verify_connectivity(&g, &decoded).certified);
+    assert!(verify_routed_diagram(&decoded).certified);
+}
