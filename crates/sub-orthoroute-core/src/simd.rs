@@ -242,26 +242,36 @@ fn has_avx512() -> bool {
 
 #[inline]
 fn has_gfni() -> bool {
-    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "gfni"))]
+    #[cfg(all(
+        feature = "simd",
+        target_arch = "x86_64",
+        target_feature = "gfni",
+        target_feature = "sse4.1"
+    ))]
     {
         true
     }
     #[cfg(all(
         feature = "simd",
         target_arch = "x86_64",
-        not(target_feature = "gfni"),
+        not(all(target_feature = "gfni", target_feature = "sse4.1")),
         target_feature = "sse2",
         feature = "std"
     ))]
     {
-        std::is_x86_feature_detected!("gfni")
+        std::is_x86_feature_detected!("gfni") && std::is_x86_feature_detected!("sse4.1")
     }
     #[cfg(not(any(
-        all(feature = "simd", target_arch = "x86_64", target_feature = "gfni"),
         all(
             feature = "simd",
             target_arch = "x86_64",
-            not(target_feature = "gfni"),
+            target_feature = "gfni",
+            target_feature = "sse4.1"
+        ),
+        all(
+            feature = "simd",
+            target_arch = "x86_64",
+            not(all(target_feature = "gfni", target_feature = "sse4.1")),
             target_feature = "sse2",
             feature = "std"
         )
@@ -290,8 +300,8 @@ pub fn crc32c(data: &[u8]) -> u32 {
             // SAFETY: SSE4.2 CRC32 is available. Loads stay inside `data`.
             return unsafe { x86::crc32c_sse42(data) };
         }
-        if has_gfni() && has_sse2() {
-            // SAFETY: GFNI + SSE2 are available. The kernel reads only `data`.
+        if has_gfni() && has_sse2() && has_sse41() {
+            // SAFETY: GFNI, SSE2, and SSE4.1 are available. The kernel reads only `data`.
             return unsafe { x86::crc32c_gfni(data) };
         }
         crc32c_scalar(data)
@@ -551,20 +561,22 @@ mod x86 {
         v as i64
     }
 
-    #[target_feature(enable = "gfni", enable = "sse2")]
+    #[target_feature(enable = "gfni", enable = "sse2", enable = "sse4.1")]
     unsafe fn gfni_table_lookup(idx: u8) -> u32 {
         let x = unsafe { _mm_set1_epi8(idx as i8) };
         let mut out = 0u32;
         for (b, rows) in GFNI_ROWS.iter().enumerate() {
             let mat = unsafe { _mm_set1_epi64x(pack_rows(*rows)) };
             let mixed = unsafe { _mm_gf2p8affine_epi64_epi8(x, mat, 0) };
-            let byte = unsafe { _mm_extract_epi8(mixed, 0) } as u8;
-            out |= (byte as u32) << (8 * b);
+            // `_mm_storeu_si128` needs SSE2 only. Avoid `_mm_extract_epi8` (SSE4.1).
+            let mut bytes = [0u8; 16];
+            unsafe { _mm_storeu_si128(bytes.as_mut_ptr().cast(), mixed) };
+            out |= (bytes[0] as u32) << (8 * b);
         }
         out
     }
 
-    #[target_feature(enable = "gfni", enable = "sse2")]
+    #[target_feature(enable = "gfni", enable = "sse2", enable = "sse4.1")]
     pub unsafe fn crc32c_gfni(data: &[u8]) -> u32 {
         let mut crc = !0u32;
         for &b in data {

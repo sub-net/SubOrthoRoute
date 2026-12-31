@@ -5,7 +5,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 
-use crate::PlacedNode;
+use crate::{PlacedNode, RouteError};
 
 /// 2D integer/float point for CDT sleeve geometry.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -178,12 +178,70 @@ fn path_clear(path: &[(i32, i32)], nodes: &[PlacedNode]) -> bool {
         .all(|w| !segment_hits_node(w[0], w[1], nodes))
 }
 
+fn simplify_ortho(path: &[(i32, i32)]) -> Vec<(i32, i32)> {
+    if path.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<(i32, i32)> = Vec::with_capacity(path.len());
+    out.push(path[0]);
+    for &p in &path[1..] {
+        if out.last() == Some(&p) {
+            continue;
+        }
+        out.push(p);
+        loop {
+            let n = out.len();
+            if n >= 3 && out[n - 1] == out[n - 3] {
+                out.pop();
+                out.pop();
+                continue;
+            }
+            if n >= 3 {
+                let a = out[n - 3];
+                let b = out[n - 2];
+                let c = out[n - 1];
+                let collinear = (a.0 == b.0 && b.0 == c.0) || (a.1 == b.1 && b.1 == c.1);
+                if collinear {
+                    out.remove(n - 2);
+                    continue;
+                }
+            }
+            break;
+        }
+    }
+    out
+}
+
+fn direct_manhattan_path(
+    start: (i32, i32),
+    goal: (i32, i32),
+    nodes: &[PlacedNode],
+) -> Option<Vec<(i32, i32)>> {
+    if start == goal {
+        return Some(vec![start]);
+    }
+    let mut candidates: Vec<Vec<(i32, i32)>> = Vec::new();
+    if start.0 == goal.0 || start.1 == goal.1 {
+        candidates.push(vec![start, goal]);
+    } else {
+        candidates.push(vec![start, (goal.0, start.1), goal]);
+        candidates.push(vec![start, (start.0, goal.1), goal]);
+    }
+    for cand in candidates {
+        let path = simplify_ortho(&cand);
+        if path_clear(&path, nodes) {
+            return Some(path);
+        }
+    }
+    None
+}
+
 /// Orthogonal A* on a Hanan grid that stays outside node interiors.
 pub fn route_ortho_avoid(
     start: (i32, i32),
     goal: (i32, i32),
     nodes: &[PlacedNode],
-) -> Vec<(i32, i32)> {
+) -> Result<Vec<(i32, i32)>, RouteError> {
     let mut xs: BTreeSet<i32> = BTreeSet::new();
     let mut ys: BTreeSet<i32> = BTreeSet::new();
     xs.insert(start.0);
@@ -207,7 +265,7 @@ pub fn route_ortho_avoid(
     let (Some(sx), Some(sy), Some(gx), Some(gy)) =
         (xi(start.0), yi(start.1), xi(goal.0), yi(goal.1))
     else {
-        return bbox_detour(start, goal, nodes);
+        return checked_bbox_or_fail(start, goal, nodes);
     };
 
     let cols = xv.len();
@@ -263,7 +321,7 @@ pub fn route_ortho_avoid(
     }
 
     if !prev.contains_key(&goal_i) {
-        return bbox_detour(start, goal, nodes);
+        return checked_bbox_or_fail(start, goal, nodes);
     }
     let mut chain = Vec::new();
     let mut cur = goal_i;
@@ -272,7 +330,12 @@ pub fn route_ortho_avoid(
         cur = prev[&cur];
     }
     chain.reverse();
-    chain
+    let path = simplify_ortho(&chain);
+    if path_clear(&path, nodes) {
+        Ok(path)
+    } else {
+        checked_bbox_or_fail(start, goal, nodes)
+    }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -518,7 +581,7 @@ pub fn route_cdt_sleeve_ortho(
     start: (i32, i32),
     goal: (i32, i32),
     obstacle_corners: &[(i32, i32)],
-) -> Vec<(i32, i32)> {
+) -> Result<Vec<(i32, i32)>, RouteError> {
     let mut nodes = Vec::new();
     // Reconstruct axis-aligned boxes from 4-corner groups when the caller packs them that way.
     if obstacle_corners.len() >= 4 && obstacle_corners.len().is_multiple_of(4) {
@@ -548,9 +611,12 @@ pub fn route_cdt_sleeve_nodes(
     goal: (i32, i32),
     nodes: &[PlacedNode],
     cache: Option<&CdtCache>,
-) -> Vec<(i32, i32)> {
+) -> Result<Vec<(i32, i32)>, RouteError> {
     if start == goal {
-        return vec![start];
+        return Ok(vec![start]);
+    }
+    if let Some(path) = direct_manhattan_path(start, goal, nodes) {
+        return Ok(path);
     }
     let owned;
     let cache_ref = if let Some(c) = cache {
@@ -592,18 +658,35 @@ pub fn route_cdt_sleeve_nodes(
     if raw.last() != Some(&goal) {
         raw.push(goal);
     }
-    let ortho = ortho_path(&raw);
+    let ortho = simplify_ortho(&ortho_path(&raw));
     if path_clear(&ortho, nodes) {
-        return ortho;
+        return Ok(ortho);
     }
-    let fallback = route_ortho_avoid(start, goal, nodes);
-    if path_clear(&fallback, nodes) {
-        return fallback;
+    if let Ok(fallback) = route_ortho_avoid(start, goal, nodes) {
+        let fallback = simplify_ortho(&fallback);
+        if path_clear(&fallback, nodes) {
+            return Ok(fallback);
+        }
     }
-    bbox_detour(start, goal, nodes)
+    checked_bbox_or_fail(start, goal, nodes)
 }
 
-fn bbox_detour(start: (i32, i32), goal: (i32, i32), nodes: &[PlacedNode]) -> Vec<(i32, i32)> {
+fn checked_bbox_or_fail(
+    start: (i32, i32),
+    goal: (i32, i32),
+    nodes: &[PlacedNode],
+) -> Result<Vec<(i32, i32)>, RouteError> {
+    match bbox_detour(start, goal, nodes) {
+        Some(path) if path_clear(&path, nodes) => Ok(simplify_ortho(&path)),
+        _ => Err(RouteError::RoutingFailed),
+    }
+}
+
+fn bbox_detour(
+    start: (i32, i32),
+    goal: (i32, i32),
+    nodes: &[PlacedNode],
+) -> Option<Vec<(i32, i32)>> {
     let mut min_x = start.0.min(goal.0);
     let mut max_x = start.0.max(goal.0);
     let mut min_y = start.1.min(goal.1);
@@ -620,16 +703,5 @@ fn bbox_detour(start: (i32, i32), goal: (i32, i32), nodes: &[PlacedNode]) -> Vec
         vec![start, (min_x, start.1), (min_x, goal.1), goal],
         vec![start, (max_x, start.1), (max_x, goal.1), goal],
     ];
-    for path in candidates {
-        if path_clear(&path, nodes) {
-            return path;
-        }
-    }
-    vec![
-        start,
-        (start.0, min_y),
-        (max_x, min_y),
-        (max_x, goal.1),
-        goal,
-    ]
+    candidates.into_iter().find(|path| path_clear(path, nodes))
 }

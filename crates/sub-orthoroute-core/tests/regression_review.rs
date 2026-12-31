@@ -592,7 +592,8 @@ fn cached_cdt_route_uses_sleeve_around_obstacle() {
     }
     let cache = sub_orthoroute_core::cdt::CdtCache::build(&pts);
     let path =
-        sub_orthoroute_core::cdt::route_cdt_sleeve_nodes((4, 14), (24, 14), &nodes, Some(&cache));
+        sub_orthoroute_core::cdt::route_cdt_sleeve_nodes((4, 14), (24, 14), &nodes, Some(&cache))
+            .expect("cached sleeve");
     assert!(path.len() >= 2, "{path:?}");
     assert_eq!(path[0], (4, 14));
     assert_eq!(*path.last().unwrap(), (24, 14));
@@ -651,4 +652,463 @@ fn decode_rejects_orphan_segments() {
         decode_sor1(&bytes).unwrap_err(),
         RouteError::InvalidGeometry
     );
+}
+
+fn same_side_parallel_graph(side: Side) -> PortGraph {
+    PortGraph {
+        nodes: vec![
+            NodeSpec {
+                id: 0,
+                parent_id: u32::MAX,
+                width: 8,
+                height: 6,
+                kind: 0,
+                depth_priority: 1,
+            },
+            NodeSpec {
+                id: 1,
+                parent_id: u32::MAX,
+                width: 8,
+                height: 6,
+                kind: 0,
+                depth_priority: 1,
+            },
+        ],
+        ports: vec![
+            PortSpec {
+                id: 1,
+                node_id: 0,
+                side,
+                offset: 1,
+                group_id: 1,
+                fixed_order: true,
+            },
+            PortSpec {
+                id: 2,
+                node_id: 0,
+                side,
+                offset: 4,
+                group_id: 1,
+                fixed_order: true,
+            },
+            PortSpec {
+                id: 3,
+                node_id: 1,
+                side,
+                offset: 1,
+                group_id: 1,
+                fixed_order: true,
+            },
+            PortSpec {
+                id: 4,
+                node_id: 1,
+                side,
+                offset: 4,
+                group_id: 1,
+                fixed_order: true,
+            },
+        ],
+        nets: vec![
+            NetSpec {
+                id: 0,
+                port_ids: vec![1, 3],
+                kind: 0,
+                preferred_layer: 0,
+            },
+            NetSpec {
+                id: 1,
+                port_ids: vec![2, 4],
+                kind: 0,
+                preferred_layer: 0,
+            },
+        ],
+    }
+}
+
+fn assert_single_layer_side(side: Side) {
+    let g = same_side_parallel_graph(side);
+    let d = layout_and_route(
+        &g,
+        &RouteOptions {
+            layer_count: 1,
+            mode: RouteMode::BusRail,
+            ..RouteOptions::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("{side:?} routing failed: {e:?}"));
+    let cert = verify_connectivity(&g, &d);
+    assert_eq!(cert.unintended_shorts, 0, "{side:?} {cert:?}");
+    assert!(cert.certified, "{side:?} {cert:?}");
+}
+
+#[test]
+fn parallel_west_port_nets_do_not_short() {
+    assert_single_layer_side(Side::West);
+}
+
+#[test]
+fn parallel_north_port_nets_do_not_short() {
+    assert_single_layer_side(Side::North);
+}
+
+#[test]
+fn parallel_south_port_nets_do_not_short() {
+    assert_single_layer_side(Side::South);
+}
+
+fn sealed_width_one_wall() -> [sub_orthoroute_core::PlacedNode; 5] {
+    [
+        sub_orthoroute_core::PlacedNode {
+            id: 0,
+            parent_id: u32::MAX,
+            x: 0,
+            y: 0,
+            w: 22,
+            h: 6,
+            kind: 0,
+            rank_score: 0,
+        },
+        sub_orthoroute_core::PlacedNode {
+            id: 1,
+            parent_id: u32::MAX,
+            x: 0,
+            y: 16,
+            w: 22,
+            h: 6,
+            kind: 0,
+            rank_score: 0,
+        },
+        sub_orthoroute_core::PlacedNode {
+            id: 2,
+            parent_id: u32::MAX,
+            x: 0,
+            y: 5,
+            w: 4,
+            h: 12,
+            kind: 0,
+            rank_score: 0,
+        },
+        sub_orthoroute_core::PlacedNode {
+            id: 3,
+            parent_id: u32::MAX,
+            x: 18,
+            y: 5,
+            w: 4,
+            h: 12,
+            kind: 0,
+            rank_score: 0,
+        },
+        sub_orthoroute_core::PlacedNode {
+            id: 4,
+            parent_id: u32::MAX,
+            x: 10,
+            y: 5,
+            w: 1,
+            h: 12,
+            kind: 0,
+            rank_score: 0,
+        },
+    ]
+}
+
+fn sealed_height_one_wall() -> [sub_orthoroute_core::PlacedNode; 5] {
+    [
+        sub_orthoroute_core::PlacedNode {
+            id: 0,
+            parent_id: u32::MAX,
+            x: 0,
+            y: 0,
+            w: 6,
+            h: 22,
+            kind: 0,
+            rank_score: 0,
+        },
+        sub_orthoroute_core::PlacedNode {
+            id: 1,
+            parent_id: u32::MAX,
+            x: 16,
+            y: 0,
+            w: 6,
+            h: 22,
+            kind: 0,
+            rank_score: 0,
+        },
+        sub_orthoroute_core::PlacedNode {
+            id: 2,
+            parent_id: u32::MAX,
+            x: 5,
+            y: 0,
+            w: 12,
+            h: 4,
+            kind: 0,
+            rank_score: 0,
+        },
+        sub_orthoroute_core::PlacedNode {
+            id: 3,
+            parent_id: u32::MAX,
+            x: 5,
+            y: 18,
+            w: 12,
+            h: 4,
+            kind: 0,
+            rank_score: 0,
+        },
+        sub_orthoroute_core::PlacedNode {
+            id: 4,
+            parent_id: u32::MAX,
+            x: 5,
+            y: 10,
+            w: 12,
+            h: 1,
+            kind: 0,
+            rank_score: 0,
+        },
+    ]
+}
+
+#[test]
+fn surrounded_width_one_wall_returns_routing_failed() {
+    let nodes = sealed_width_one_wall();
+    assert_eq!(
+        sub_orthoroute_core::cdt::route_cdt_sleeve_nodes((6, 10), (14, 10), &nodes, None)
+            .unwrap_err(),
+        RouteError::RoutingFailed
+    );
+    assert_eq!(
+        sub_orthoroute_core::cdt::route_cdt_sleeve_nodes((14, 10), (6, 10), &nodes, None)
+            .unwrap_err(),
+        RouteError::RoutingFailed
+    );
+}
+
+#[test]
+fn surrounded_height_one_wall_returns_routing_failed() {
+    let nodes = sealed_height_one_wall();
+    assert_eq!(
+        sub_orthoroute_core::cdt::route_cdt_sleeve_nodes((10, 6), (10, 14), &nodes, None)
+            .unwrap_err(),
+        RouteError::RoutingFailed
+    );
+    assert_eq!(
+        sub_orthoroute_core::cdt::route_cdt_sleeve_nodes((10, 14), (10, 6), &nodes, None)
+            .unwrap_err(),
+        RouteError::RoutingFailed
+    );
+}
+
+fn path_manhattan(path: &[(i32, i32)]) -> i32 {
+    path.windows(2)
+        .map(|w| (w[0].0 - w[1].0).abs() + (w[0].1 - w[1].1).abs())
+        .sum()
+}
+
+fn path_backtracks(path: &[(i32, i32)]) -> bool {
+    for w in path.windows(3) {
+        let (a, b, c) = (w[0], w[1], w[2]);
+        if a.0 == b.0 && b.0 == c.0 {
+            let d0 = (b.1 - a.1).signum();
+            let d1 = (c.1 - b.1).signum();
+            if d0 != 0 && d1 == -d0 {
+                return true;
+            }
+        }
+        if a.1 == b.1 && b.1 == c.1 {
+            let d0 = (b.0 - a.0).signum();
+            let d1 = (c.0 - b.0).signum();
+            if d0 != 0 && d1 == -d0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[test]
+fn unobstructed_cached_cdt_strip_is_manhattan_without_backtrack() {
+    let pts = vec![
+        sub_orthoroute_core::cdt::Pt2 { x: 0.0, y: 0.0 },
+        sub_orthoroute_core::cdt::Pt2 { x: 10.0, y: 8.0 },
+        sub_orthoroute_core::cdt::Pt2 { x: 3.0, y: 1.0 },
+        sub_orthoroute_core::cdt::Pt2 { x: 7.0, y: 2.0 },
+        sub_orthoroute_core::cdt::Pt2 { x: 4.0, y: 6.0 },
+        sub_orthoroute_core::cdt::Pt2 { x: 8.0, y: 5.0 },
+    ];
+    let cache = sub_orthoroute_core::cdt::CdtCache::build(&pts);
+    let path = sub_orthoroute_core::cdt::route_cdt_sleeve_nodes((0, 0), (10, 8), &[], Some(&cache))
+        .unwrap();
+    assert_eq!(path.first().copied(), Some((0, 0)));
+    assert_eq!(path.last().copied(), Some((10, 8)));
+    assert_eq!(path_manhattan(&path), 18, "{path:?}");
+    assert!(!path_backtracks(&path), "{path:?}");
+}
+
+#[test]
+fn nested_parent_child_containment_certifies() {
+    let g = PortGraph {
+        nodes: vec![
+            NodeSpec {
+                id: 0,
+                parent_id: u32::MAX,
+                width: 20,
+                height: 16,
+                kind: 0,
+                depth_priority: 1,
+            },
+            NodeSpec {
+                id: 1,
+                parent_id: 0,
+                width: 6,
+                height: 4,
+                kind: 0,
+                depth_priority: 1,
+            },
+            NodeSpec {
+                id: 2,
+                parent_id: 0,
+                width: 6,
+                height: 4,
+                kind: 0,
+                depth_priority: 1,
+            },
+        ],
+        ports: Vec::new(),
+        nets: Vec::new(),
+    };
+    let d = layout_and_route(&g, &RouteOptions::default()).unwrap();
+    let parent = d.nodes.iter().find(|n| n.id == 0).unwrap();
+    for child in d.nodes.iter().filter(|n| n.parent_id == 0) {
+        assert!(child.x >= parent.x, "{child:?} vs {parent:?}");
+        assert!(child.y >= parent.y, "{child:?} vs {parent:?}");
+        assert!(
+            child.x + child.w as i32 <= parent.x + parent.w as i32,
+            "{child:?} vs {parent:?}"
+        );
+        assert!(
+            child.y + child.h as i32 <= parent.y + parent.h as i32,
+            "{child:?} vs {parent:?}"
+        );
+    }
+    let cert = verify_connectivity(&g, &d);
+    assert_eq!(cert.node_overlaps, 0, "{cert:?}");
+    assert!(cert.certified, "{cert:?}");
+}
+
+#[test]
+fn port_resize_keeps_child_inside_parent_without_interior_crossings() {
+    let mut ports = Vec::new();
+    let mut nets = Vec::new();
+    for i in 0..12 {
+        ports.push(PortSpec {
+            id: i + 1,
+            node_id: 1,
+            side: Side::North,
+            offset: i + 1,
+            group_id: 1,
+            fixed_order: true,
+        });
+    }
+    ports.push(PortSpec {
+        id: 100,
+        node_id: 2,
+        side: Side::South,
+        offset: 1,
+        group_id: 1,
+        fixed_order: true,
+    });
+    nets.push(NetSpec {
+        id: 0,
+        port_ids: vec![1, 100],
+        kind: 0,
+        preferred_layer: 0,
+    });
+    ports.push(PortSpec {
+        id: 20,
+        node_id: 1,
+        side: Side::East,
+        offset: 1,
+        group_id: 2,
+        fixed_order: true,
+    });
+    ports.push(PortSpec {
+        id: 21,
+        node_id: 2,
+        side: Side::West,
+        offset: 1,
+        group_id: 2,
+        fixed_order: true,
+    });
+    nets.push(NetSpec {
+        id: 20,
+        port_ids: vec![20, 21],
+        kind: 0,
+        preferred_layer: 0,
+    });
+    let g = PortGraph {
+        nodes: vec![
+            NodeSpec {
+                id: 0,
+                parent_id: u32::MAX,
+                width: 20,
+                height: 16,
+                kind: 0,
+                depth_priority: 1,
+            },
+            NodeSpec {
+                id: 1,
+                parent_id: 0,
+                width: 6,
+                height: 8,
+                kind: 0,
+                depth_priority: 1,
+            },
+            NodeSpec {
+                id: 2,
+                parent_id: u32::MAX,
+                width: 16,
+                height: 8,
+                kind: 0,
+                depth_priority: 1,
+            },
+        ],
+        ports,
+        nets,
+    };
+    for mode in [
+        RouteMode::ChannelGrid,
+        RouteMode::BusRail,
+        RouteMode::CdtSleeve,
+    ] {
+        let d = layout_and_route(
+            &g,
+            &RouteOptions {
+                mode,
+                layer_count: 4,
+                ..RouteOptions::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("{mode:?} failed: {e:?}"));
+        let parent = d.nodes.iter().find(|n| n.id == 0).unwrap();
+        let child = d.nodes.iter().find(|n| n.id == 1).unwrap();
+        assert!(child.w >= 13, "{mode:?} child not resized: {child:?}");
+        assert!(child.x >= parent.x, "{mode:?} {child:?} vs {parent:?}");
+        assert!(child.y >= parent.y, "{mode:?} {child:?} vs {parent:?}");
+        assert!(
+            child.x + child.w as i32 <= parent.x + parent.w as i32,
+            "{mode:?} {child:?} vs {parent:?}"
+        );
+        assert!(
+            child.y + child.h as i32 <= parent.y + parent.h as i32,
+            "{mode:?} {child:?} vs {parent:?}"
+        );
+        let east = d.ports.iter().find(|p| p.id == 20).unwrap();
+        assert_eq!(
+            east.x,
+            child.x + child.w as i32,
+            "{mode:?} east port inside resized node: {east:?} {child:?}"
+        );
+        let cert = verify_connectivity(&g, &d);
+        assert_eq!(cert.wire_node_hits, 0, "{mode:?} {cert:?}");
+        assert_eq!(cert.unintended_shorts, 0, "{mode:?} {cert:?}");
+        assert!(cert.certified, "{mode:?} {cert:?}");
+    }
 }

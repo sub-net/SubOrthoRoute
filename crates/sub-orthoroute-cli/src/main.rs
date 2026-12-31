@@ -183,10 +183,11 @@ fn main() {
             let diag = decode_sor1(&fs::read(&in_path).unwrap_or_else(|e| die(&e.to_string())))
                 .unwrap_or_else(|e| die(&e.to_string()));
             let scale = 10;
+            let pad = 2;
+            let vb_w = diag.bounds_w.saturating_mul(scale).saturating_add(pad * 2);
+            let vb_h = diag.bounds_h.saturating_mul(scale).saturating_add(pad * 2);
             let mut svg = format!(
-                "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {} {}\">\n",
-                diag.bounds_w * scale,
-                diag.bounds_h * scale
+                "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"-{pad} -{pad} {vb_w} {vb_h}\">\n"
             );
             for s in &diag.segments {
                 let color = if s.layer == 0 { "#0b5" } else { "#06c" };

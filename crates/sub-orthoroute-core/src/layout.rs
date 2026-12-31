@@ -118,6 +118,23 @@ fn barycenter_cached(nbrs: Option<&Vec<u32>>, pos: &BTreeMap<u32, usize>) -> f32
     }
 }
 
+fn resize_nodes_for_ports(graph: &PortGraph, sizes: &mut BTreeMap<u32, (u32, u32)>) {
+    let mut side_counts: BTreeMap<(u32, Side), u32> = BTreeMap::new();
+    for p in &graph.ports {
+        *side_counts.entry((p.node_id, p.side)).or_insert(0) += 1;
+    }
+    for (&(nid, side), &count) in &side_counts {
+        let Some(sz) = sizes.get_mut(&nid) else {
+            continue;
+        };
+        let need = count.saturating_add(1);
+        match side {
+            Side::North | Side::South => sz.0 = sz.0.max(need),
+            Side::East | Side::West => sz.1 = sz.1.max(need),
+        }
+    }
+}
+
 fn nest_children(
     graph: &PortGraph,
     node_map: &BTreeMap<u32, usize>,
@@ -531,6 +548,7 @@ pub fn compute_layout(graph: &PortGraph, opts: &RouteOptions) -> Result<LayoutRe
             .ok_or(RouteError::InvalidGraph)?;
     }
 
+    resize_nodes_for_ports(graph, &mut sizes);
     nest_children(graph, &node_map, &mut node_coords, &mut sizes);
     separate_overlaps(graph, &mut node_coords, &sizes);
     contain_children(graph, &mut node_coords, &mut sizes);
@@ -620,20 +638,11 @@ pub fn compute_layout(graph: &PortGraph, opts: &RouteOptions) -> Result<LayoutRe
             ordered.extend(gports);
         }
 
-        let mut side_len = match side {
+        let side_len = match side {
             Side::North | Side::South => nw,
             Side::East | Side::West => nh,
         };
         let count = ordered.len() as u32;
-        if count + 1 > side_len {
-            side_len = count + 1;
-            if let Some(node) = placed_nodes.iter_mut().find(|n| n.id == nid) {
-                match side {
-                    Side::North | Side::South => node.w = node.w.max(side_len),
-                    Side::East | Side::West => node.h = node.h.max(side_len),
-                }
-            }
-        }
         let mut used_off = BTreeSet::new();
         for (slot_i, p_idx) in ordered.into_iter().enumerate() {
             let p = &graph.ports[p_idx];

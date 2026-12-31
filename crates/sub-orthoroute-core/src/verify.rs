@@ -40,22 +40,65 @@ fn node_interior_hit(n: &crate::PlacedNode, x0: i32, y0: i32, x1: i32, y1: i32) 
     crate::wire_hits_node_interior(n, x0, y0, x1, y1)
 }
 
+fn node_parent_map(diagram: &RoutedDiagram) -> BTreeMap<u32, u32> {
+    diagram.nodes.iter().map(|n| (n.id, n.parent_id)).collect()
+}
+
+fn is_ancestor_node(parents: &BTreeMap<u32, u32>, mut node: u32, ancestor: u32) -> bool {
+    let mut guard = 0usize;
+    while let Some(&p) = parents.get(&node) {
+        if p == u32::MAX || guard > parents.len() {
+            return false;
+        }
+        if p == ancestor {
+            return true;
+        }
+        node = p;
+        guard += 1;
+    }
+    false
+}
+
+fn child_inside_parent(parent: &crate::PlacedNode, child: &crate::PlacedNode) -> bool {
+    let child_r = child.x.saturating_add(child.w as i32);
+    let child_b = child.y.saturating_add(child.h as i32);
+    let parent_r = parent.x.saturating_add(parent.w as i32);
+    let parent_b = parent.y.saturating_add(parent.h as i32);
+    child.x >= parent.x && child.y >= parent.y && child_r <= parent_r && child_b <= parent_b
+}
+
+fn aabb_overlap_nodes(a: &crate::PlacedNode, b: &crate::PlacedNode) -> bool {
+    let ax1 = a.x.saturating_add(a.w as i32);
+    let ay1 = a.y.saturating_add(a.h as i32);
+    let bx1 = b.x.saturating_add(b.w as i32);
+    let by1 = b.y.saturating_add(b.h as i32);
+    a.x < bx1 && ax1 > b.x && a.y < by1 && ay1 > b.y
+}
+
 fn count_node_overlaps(diagram: &RoutedDiagram) -> usize {
     let n = diagram.nodes.len();
     if n < 2 {
         return 0;
     }
-    let mut xs = Vec::with_capacity(n);
-    let mut ys = Vec::with_capacity(n);
-    let mut xe = Vec::with_capacity(n);
-    let mut ye = Vec::with_capacity(n);
-    for node in &diagram.nodes {
-        xs.push(node.x);
-        ys.push(node.y);
-        xe.push(node.x.saturating_add(node.w as i32));
-        ye.push(node.y.saturating_add(node.h as i32));
+    let parents = node_parent_map(diagram);
+    let mut overlaps = 0usize;
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let a = &diagram.nodes[i];
+            let b = &diagram.nodes[j];
+            let a_in_b = is_ancestor_node(&parents, a.id, b.id);
+            let b_in_a = is_ancestor_node(&parents, b.id, a.id);
+            if a_in_b || b_in_a {
+                let (parent, child) = if a_in_b { (b, a) } else { (a, b) };
+                if !child_inside_parent(parent, child) {
+                    overlaps += 1;
+                }
+            } else if aabb_overlap_nodes(a, b) {
+                overlaps += 1;
+            }
+        }
     }
-    simd::count_aabb_overlaps(&xs, &ys, &xe, &ye)
+    overlaps
 }
 
 type IntervalItem = (i32, i32, u32, u8);
@@ -93,6 +136,10 @@ fn count_wire_node_hits(diagram: &RoutedDiagram) -> usize {
     let mut hits = 0usize;
     for s in &diagram.segments {
         for n in &diagram.nodes {
+            // Parent containers are not solid. Child interiors still count.
+            if diagram.nodes.iter().any(|c| c.parent_id == n.id) {
+                continue;
+            }
             if node_interior_hit(n, s.x0, s.y0, s.x1, s.y1) {
                 hits += 1;
             }

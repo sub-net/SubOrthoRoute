@@ -454,6 +454,170 @@ fn emit_path(buf: &mut RouteBuf<'_>, pts: &[(i32, i32)], net_id: u32, flags: u8)
     }
 }
 
+fn stub_legal(buf: &RouteBuf<'_>, nodes: &[PlacedNode], p: &PlacedPort, net_id: u32) -> bool {
+    let start = (p.x, p.y);
+    let esc = escape_point(p);
+    if start == esc {
+        return true;
+    }
+    let stub = [start, esc];
+    !(row_hits_node(nodes, p.y, p.x, esc.0)
+        || column_hits_node(nodes, p.x, p.y, esc.1)
+        || !path_legal_occupy_only(buf, &stub, net_id))
+}
+
+fn connect_to_vspine(
+    buf: &RouteBuf<'_>,
+    nodes: &[PlacedNode],
+    esc: (i32, i32),
+    spine_x: i32,
+    net_id: u32,
+    y_lo: i32,
+    y_hi: i32,
+) -> Option<Vec<(i32, i32)>> {
+    let direct = vec![esc, (spine_x, esc.1)];
+    if path_legal(buf, nodes, &direct, net_id) {
+        return Some(direct);
+    }
+    for gy in y_lo..=y_hi {
+        let detour = vec![esc, (esc.0, gy), (spine_x, gy)];
+        if path_legal(buf, nodes, &detour, net_id) {
+            return Some(detour);
+        }
+    }
+    None
+}
+
+fn connect_to_hspine(
+    buf: &RouteBuf<'_>,
+    nodes: &[PlacedNode],
+    esc: (i32, i32),
+    spine_y: i32,
+    net_id: u32,
+    x_lo: i32,
+    x_hi: i32,
+) -> Option<Vec<(i32, i32)>> {
+    let direct = vec![esc, (esc.0, spine_y)];
+    if path_legal(buf, nodes, &direct, net_id) {
+        return Some(direct);
+    }
+    for gx in x_lo..=x_hi {
+        let detour = vec![esc, (gx, esc.1), (gx, spine_y)];
+        if path_legal(buf, nodes, &detour, net_id) {
+            return Some(detour);
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_vertical_spine(
+    buf: &mut RouteBuf<'_>,
+    nodes: &[PlacedNode],
+    ports: &[PlacedPort],
+    net_id: u32,
+    flags: u8,
+    spine_x: i32,
+    y_lo: i32,
+    y_hi: i32,
+    max_right: i32,
+    max_bottom: i32,
+) -> bool {
+    let mut planned: Vec<Vec<(i32, i32)>> = Vec::new();
+    let mut ys = Vec::new();
+    for p in ports {
+        if !stub_legal(buf, nodes, p, net_id) {
+            return false;
+        }
+        let start = (p.x, p.y);
+        let esc = escape_point(p);
+        let Some(path) = connect_to_vspine(buf, nodes, esc, spine_x, net_id, y_lo, y_hi) else {
+            return false;
+        };
+        if let Some(&(_, y)) = path.last() {
+            ys.push(y);
+        }
+        let mut full = vec![start];
+        full.extend(path);
+        planned.push(full);
+    }
+    if ys.is_empty() {
+        return false;
+    }
+    let y0 = *ys.iter().min().unwrap();
+    let y1 = *ys.iter().max().unwrap();
+    let spine = [(spine_x, y0), (spine_x, y1)];
+    if y0 != y1 && !path_legal(buf, nodes, &spine, net_id) {
+        return false;
+    }
+    for path in &planned {
+        emit_path(buf, path, net_id, flags);
+    }
+    if y0 != y1 {
+        emit_path(buf, &spine, net_id, flags);
+    }
+    *buf.max_x = (*buf.max_x).max(spine_x).max(max_right);
+    *buf.max_y = (*buf.max_y).max(y1).max(max_bottom);
+    if spine_x < 0 {
+        *buf.max_x = (*buf.max_x).max(0);
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_horizontal_spine(
+    buf: &mut RouteBuf<'_>,
+    nodes: &[PlacedNode],
+    ports: &[PlacedPort],
+    net_id: u32,
+    flags: u8,
+    spine_y: i32,
+    x_lo: i32,
+    x_hi: i32,
+    max_right: i32,
+    max_bottom: i32,
+) -> bool {
+    let mut planned: Vec<Vec<(i32, i32)>> = Vec::new();
+    let mut xs = Vec::new();
+    for p in ports {
+        if !stub_legal(buf, nodes, p, net_id) {
+            return false;
+        }
+        let start = (p.x, p.y);
+        let esc = escape_point(p);
+        let Some(path) = connect_to_hspine(buf, nodes, esc, spine_y, net_id, x_lo, x_hi) else {
+            return false;
+        };
+        if let Some(&(x, _)) = path.last() {
+            xs.push(x);
+        }
+        let mut full = vec![start];
+        full.extend(path);
+        planned.push(full);
+    }
+    if xs.is_empty() {
+        return false;
+    }
+    let x0 = *xs.iter().min().unwrap();
+    let x1 = *xs.iter().max().unwrap();
+    let spine = [(x0, spine_y), (x1, spine_y)];
+    if x0 != x1 && !path_legal(buf, nodes, &spine, net_id) {
+        return false;
+    }
+    for path in &planned {
+        emit_path(buf, path, net_id, flags);
+    }
+    if x0 != x1 {
+        emit_path(buf, &spine, net_id, flags);
+    }
+    *buf.max_x = (*buf.max_x).max(x1).max(max_right);
+    *buf.max_y = (*buf.max_y).max(spine_y).max(max_bottom);
+    if spine_y < 0 {
+        *buf.max_y = (*buf.max_y).max(0);
+    }
+    true
+}
+
 fn route_single_layer_net(
     buf: &mut RouteBuf<'_>,
     nodes: &[PlacedNode],
@@ -474,6 +638,9 @@ fn route_single_layer_net(
         .map(|n| n.y.saturating_add(n.h as i32))
         .max()
         .unwrap_or(0);
+    let prefer_h = ports
+        .iter()
+        .all(|p| matches!(p.side, Side::North | Side::South));
 
     for extra in 0..32 {
         let right = max_right
@@ -484,69 +651,54 @@ fn route_single_layer_net(
             .saturating_sub(2)
             .saturating_sub((track_i as i32).saturating_mul(2))
             .saturating_sub(extra * 2);
-        for side in [right, left] {
-            let mut planned: Vec<Vec<(i32, i32)>> = Vec::new();
-            let mut ys = Vec::new();
-            let mut ok = true;
-            for p in ports {
-                let start = (p.x, p.y);
-                let esc = escape_point(p);
-                let stub = [start, esc];
-                if start != esc
-                    && (row_hits_node(nodes, p.y, p.x, esc.0)
-                        || column_hits_node(nodes, p.x, p.y, esc.1)
-                        || !path_legal_occupy_only(buf, &stub, net_id))
-                {
-                    ok = false;
-                    break;
+        let top = min_top
+            .saturating_sub(2)
+            .saturating_sub((track_i as i32).saturating_mul(2))
+            .saturating_sub(extra * 2);
+        let bottom = max_bottom
+            .saturating_add(2)
+            .saturating_add((track_i as i32).saturating_mul(2))
+            .saturating_add(extra * 2);
+        let y_lo = min_top.saturating_sub(8 + extra * 2);
+        let y_hi = max_bottom.saturating_add(8 + extra * 2);
+        let x_lo = min_left.saturating_sub(8 + extra * 2);
+        let x_hi = max_right.saturating_add(8 + extra * 2);
+
+        let v_spines = if ports.iter().all(|p| p.side == Side::West) {
+            [left, right]
+        } else {
+            [right, left]
+        };
+        let h_spines = if ports.iter().all(|p| p.side == Side::South) {
+            [bottom, top]
+        } else {
+            [top, bottom]
+        };
+        let v_first = !prefer_h;
+        if v_first {
+            for spine_x in v_spines {
+                if try_vertical_spine(
+                    buf, nodes, ports, net_id, flags, spine_x, y_lo, y_hi, max_right, max_bottom,
+                ) {
+                    return Ok(());
                 }
-                let mut cand = None;
-                let direct = vec![esc, (side, esc.1)];
-                if path_legal(buf, nodes, &direct, net_id) {
-                    cand = Some(direct);
-                } else {
-                    let y_lo = min_top.saturating_sub(8 + extra * 2);
-                    let y_hi = max_bottom.saturating_add(8 + extra * 2);
-                    for gy in y_lo..=y_hi {
-                        let detour = vec![esc, (esc.0, gy), (side, gy)];
-                        if path_legal(buf, nodes, &detour, net_id) {
-                            cand = Some(detour);
-                            break;
-                        }
-                    }
+            }
+        }
+        for spine_y in h_spines {
+            if try_horizontal_spine(
+                buf, nodes, ports, net_id, flags, spine_y, x_lo, x_hi, max_right, max_bottom,
+            ) {
+                return Ok(());
+            }
+        }
+        if !v_first {
+            for spine_x in v_spines {
+                if try_vertical_spine(
+                    buf, nodes, ports, net_id, flags, spine_x, y_lo, y_hi, max_right, max_bottom,
+                ) {
+                    return Ok(());
                 }
-                let Some(path) = cand else {
-                    ok = false;
-                    break;
-                };
-                if let Some(&(_, y)) = path.last() {
-                    ys.push(y);
-                }
-                let mut full = vec![start];
-                full.extend(path);
-                planned.push(full);
             }
-            if !ok || ys.is_empty() {
-                continue;
-            }
-            let y0 = *ys.iter().min().unwrap();
-            let y1 = *ys.iter().max().unwrap();
-            let spine = [(side, y0), (side, y1)];
-            if y0 != y1 && !path_legal(buf, nodes, &spine, net_id) {
-                continue;
-            }
-            for path in &planned {
-                emit_path(buf, path, net_id, flags);
-            }
-            if y0 != y1 {
-                emit_path(buf, &spine, net_id, flags);
-            }
-            *buf.max_x = (*buf.max_x).max(side).max(max_right);
-            *buf.max_y = (*buf.max_y).max(y1).max(max_bottom);
-            if side < 0 {
-                *buf.max_x = (*buf.max_x).max(0);
-            }
-            return Ok(());
         }
     }
     Err(RouteError::RoutingFailed)
@@ -571,6 +723,13 @@ pub fn layout_and_route(
 
     let (nodes, ports, base_w, base_h, layout_crossings) = compute_layout(graph, opts)?;
     let port_map: BTreeMap<u32, PlacedPort> = ports.iter().map(|&p| (p.id, p)).collect();
+    // Parent containers are not solid obstacles. Wires may run inside a parent
+    // while still avoiding child interiors.
+    let obstacles: Vec<PlacedNode> = nodes
+        .iter()
+        .copied()
+        .filter(|n| !nodes.iter().any(|c| c.parent_id == n.id))
+        .collect();
 
     let mut routed_nets: Vec<RoutedNet> = Vec::with_capacity(graph.nets.len());
     let mut segments: Vec<WireSegment> = Vec::new();
@@ -595,7 +754,7 @@ pub fn layout_and_route(
                 y: p.y as f64,
             });
         }
-        for n in &nodes {
+        for n in &obstacles {
             pts.push(Pt2 {
                 x: (n.x - 1) as f64,
                 y: (n.y - 1) as f64,
@@ -654,7 +813,7 @@ pub fn layout_and_route(
             if layers == 1 {
                 route_single_layer_net(
                     &mut buf,
-                    &nodes,
+                    &obstacles,
                     &stub_ports,
                     net.id,
                     u8::from(net.kind == 1),
@@ -694,7 +853,7 @@ pub fn layout_and_route(
                     if stub1 != base_layer {
                         push_via(&mut buf, e1.0, e1.1, net.id, stub1, base_layer);
                     }
-                    let pts = route_cdt_sleeve_nodes(e0, e1, &nodes, cdt_cache.as_ref());
+                    let pts = route_cdt_sleeve_nodes(e0, e1, &obstacles, cdt_cache.as_ref())?;
                     emit_polyline(&mut buf, &pts, net.id, base_layer, vert_layer, sleeve_flags);
                     if vert_layer != base_layer {
                         push_via(&mut buf, e0.0, e0.1, net.id, base_layer, vert_layer);
@@ -725,12 +884,13 @@ pub fn layout_and_route(
                     let stub_layer = if p.y == esc.1 { base_layer } else { vert_layer };
                     push_seg(&mut buf, p.x, p.y, esc.0, esc.1, net.id, stub_layer, is_bus);
                     let chosen = match connect_escape_to_trunk(
-                        &mut buf, &nodes, esc, trunk_y, net.id, base_layer, vert_layer, is_bus,
+                        &mut buf, &obstacles, esc, trunk_y, net.id, base_layer, vert_layer, is_bus,
                         layers, stub_layer,
                     ) {
                         Ok(x) => x,
                         Err(_) => {
-                            let path = crate::cdt::route_ortho_avoid(esc, (esc.0, trunk_y), &nodes);
+                            let path =
+                                crate::cdt::route_ortho_avoid(esc, (esc.0, trunk_y), &obstacles)?;
                             emit_polyline(&mut buf, &path, net.id, base_layer, vert_layer, is_bus);
                             if vert_layer != base_layer {
                                 push_via(&mut buf, esc.0, trunk_y, net.id, vert_layer, base_layer);
