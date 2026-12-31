@@ -116,17 +116,47 @@ impl<'a> Parser<'a> {
         if self.s.get(self.i) == Some(&b'-') {
             self.i += 1;
         }
-        while self.s.get(self.i).is_some_and(|c| c.is_ascii_digit()) {
-            self.i += 1;
+        match self.s.get(self.i).copied() {
+            Some(b'0') => {
+                self.i += 1;
+                if self.s.get(self.i).is_some_and(|c| c.is_ascii_digit()) {
+                    return Err("bad number");
+                }
+            }
+            Some(c) if (b'1'..=b'9').contains(&c) => {
+                self.i += 1;
+                while self.s.get(self.i).is_some_and(|c| c.is_ascii_digit()) {
+                    self.i += 1;
+                }
+            }
+            _ => return Err("bad number"),
         }
         if self.s.get(self.i) == Some(&b'.') {
             self.i += 1;
+            if !self.s.get(self.i).is_some_and(|c| c.is_ascii_digit()) {
+                return Err("bad number");
+            }
+            while self.s.get(self.i).is_some_and(|c| c.is_ascii_digit()) {
+                self.i += 1;
+            }
+        }
+        if matches!(self.s.get(self.i), Some(&b'e') | Some(&b'E')) {
+            self.i += 1;
+            if matches!(self.s.get(self.i), Some(&b'+') | Some(&b'-')) {
+                self.i += 1;
+            }
+            if !self.s.get(self.i).is_some_and(|c| c.is_ascii_digit()) {
+                return Err("bad number");
+            }
             while self.s.get(self.i).is_some_and(|c| c.is_ascii_digit()) {
                 self.i += 1;
             }
         }
         let txt = core::str::from_utf8(&self.s[start..self.i]).map_err(|_| "bad number")?;
         let n: f64 = txt.parse().map_err(|_| "bad number")?;
+        if !n.is_finite() {
+            return Err("bad number");
+        }
         Ok(Json::Num(n))
     }
     fn array(&mut self) -> Result<Json, &'static str> {
@@ -576,5 +606,46 @@ mod tests {
                 .unwrap_err(),
             "duplicate object key"
         );
+    }
+
+    #[test]
+    fn rfc8259_numbers_are_accepted() {
+        let unit = parse_opts(
+            &Parser::new(r#"{"target_aspect_ratio":1e0}"#)
+                .parse()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(unit.target_aspect_ratio, 1.0);
+
+        match Parser::new("1.5e+1").parse().unwrap() {
+            Json::Num(n) => assert_eq!(n, 15.0),
+            other => panic!("expected number, got {other:?}"),
+        }
+        match Parser::new("25E-1").parse().unwrap() {
+            Json::Num(n) => assert_eq!(n, 2.5),
+            other => panic!("expected number, got {other:?}"),
+        }
+
+        let layers = parse_opts(&Parser::new(r#"{"layers":2e0}"#).parse().unwrap()).unwrap();
+        assert_eq!(layers.layer_count, 2);
+    }
+
+    #[test]
+    fn malformed_json_numbers_are_rejected() {
+        for src in [
+            r#"{"layers":02}"#,
+            r#"{"layers":-02}"#,
+            r#"{"layers":2.}"#,
+            r#"{"target_aspect_ratio":.5}"#,
+            r#"{"target_aspect_ratio":1e}"#,
+            r#"{"target_aspect_ratio":1e+}"#,
+            r#"{"target_aspect_ratio":1e400}"#,
+        ] {
+            assert!(
+                Parser::new(src).parse().is_err(),
+                "parser must reject {src}"
+            );
+        }
     }
 }

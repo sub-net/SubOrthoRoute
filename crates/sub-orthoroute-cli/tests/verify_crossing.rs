@@ -1211,3 +1211,149 @@ fn cli_verify_accepts_split_y22_layer_bridge_with_via() {
         }
     }
 }
+
+fn twenty_five_port_three_layer_bytes(swap_first_two: bool, reverse: bool) -> Vec<u8> {
+    let mut nodes = Vec::new();
+    let mut ports = Vec::new();
+    let mut port_ids = Vec::new();
+    for i in 0..25u32 {
+        nodes.push(PlacedNode {
+            id: i,
+            parent_id: u32::MAX,
+            x: 10 * i as i32,
+            y: 22,
+            w: 8,
+            h: 6,
+            kind: 0,
+            rank_score: 0,
+        });
+        ports.push(PlacedPort {
+            id: i + 1,
+            node_id: i,
+            group_id: 1,
+            side: Side::North,
+            flags: 1,
+            offset: 4,
+            x: 4 + 10 * i as i32,
+            y: 22,
+        });
+        port_ids.push(i + 1);
+    }
+    let mut segments = vec![
+        WireSegment {
+            x0: 64,
+            y0: 22,
+            x1: 184,
+            y1: 22,
+            net_id: 0,
+            layer: 1,
+            flags: 0,
+        },
+        WireSegment {
+            x0: 4,
+            y0: 22,
+            x1: 124,
+            y1: 22,
+            net_id: 0,
+            layer: 0,
+            flags: 0,
+        },
+        WireSegment {
+            x0: 134,
+            y0: 22,
+            x1: 244,
+            y1: 22,
+            net_id: 0,
+            layer: 0,
+            flags: 0,
+        },
+    ];
+    for i in 0..25 {
+        let x = 4 + 10 * i;
+        segments.push(WireSegment {
+            x0: x,
+            y0: 22,
+            x1: x,
+            y1: 21,
+            net_id: 0,
+            layer: 2,
+            flags: 0,
+        });
+    }
+    if swap_first_two {
+        segments.swap(0, 1);
+    }
+    if reverse {
+        segments.reverse();
+    }
+    let diagram = RoutedDiagram {
+        flags: 0,
+        route_mode: RouteMode::BusRail,
+        layer_count: 3,
+        tile_size_m: 1.0,
+        target_aspect_ratio: 0.0,
+        bounds_w: 256,
+        bounds_h: 32,
+        crossing_count: 0,
+        nodes,
+        ports,
+        nets: vec![RoutedNet {
+            net_id: 0,
+            kind: 0,
+            layer: 0,
+            seg_start: 0,
+            seg_count: segments.len() as u32,
+            port_ids,
+        }],
+        segments,
+        vias: Vec::new(),
+        cells: Vec::new(),
+        pyramid: TilePyramid {
+            max_zoom: 0,
+            tiles: Vec::new(),
+        },
+    };
+    encode_sor1(&diagram).expect("25-port three-layer diagram must encode")
+}
+
+#[test]
+fn cli_verify_rejects_twenty_five_port_three_layer_in_every_segment_order() {
+    for (tag, swap, reverse) in [
+        ("orig", false, false),
+        ("swap", true, false),
+        ("rev", false, true),
+    ] {
+        let bytes = twenty_five_port_three_layer_bytes(swap, reverse);
+        let output = cli_verify_bytes(&bytes, &format!("p25-{tag}"));
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains("\"certified\":false"),
+            "CLI verify output: {stdout}"
+        );
+        assert!(
+            stdout.contains("\"missing_links\":1"),
+            "CLI verify output: {stdout}"
+        );
+        assert!(
+            stdout.contains("\"unintended_shorts\":0"),
+            "CLI verify output: {stdout}"
+        );
+        assert!(
+            stdout.contains("\"node_overlaps\":0"),
+            "CLI verify output: {stdout}"
+        );
+        assert!(
+            stdout.contains("\"illegal_shared_segments\":0"),
+            "CLI verify output: {stdout}"
+        );
+        assert!(
+            stdout.contains("\"dangling_stubs\":0"),
+            "CLI verify output: {stdout}"
+        );
+        assert!(
+            stdout.contains("\"wire_node_hits\":0"),
+            "CLI verify output: {stdout}"
+        );
+    }
+}

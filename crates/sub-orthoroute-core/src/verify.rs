@@ -843,19 +843,6 @@ fn distinct_nonempty_root_sets(port_roots: &[BTreeSet<usize>]) -> BTreeSet<BTree
     sets
 }
 
-/// Force every singleton `{r}` into the cover and drop every set that contains `r`.
-fn unit_propagate_hitting_set(sets: &mut BTreeSet<BTreeSet<usize>>) -> usize {
-    let mut k = 0usize;
-    while let Some(singleton) = sets.iter().find(|s| s.len() == 1).cloned() {
-        let Some(&root) = singleton.iter().next() else {
-            break;
-        };
-        k += 1;
-        sets.retain(|s| !s.contains(&root));
-    }
-    k
-}
-
 /// Smallest root ID that appears in every remaining set, if one exists.
 fn common_hitting_root(sets: &BTreeSet<BTreeSet<usize>>) -> Option<usize> {
     let first = sets.iter().next()?;
@@ -865,20 +852,143 @@ fn common_hitting_root(sets: &BTreeSet<BTreeSet<usize>>) -> Option<usize> {
         .find(|&root| sets.iter().all(|s| s.contains(&root)))
 }
 
-/// Greedy hitting set: most uncovered hits, then smallest root ID.
-fn greedy_hitting_set_size(sets: &BTreeSet<BTreeSet<usize>>) -> usize {
-    let mut remaining: Vec<BTreeSet<usize>> = sets.iter().cloned().collect();
+fn sets_to_vecs(sets: &BTreeSet<BTreeSet<usize>>) -> Vec<Vec<usize>> {
+    sets.iter().map(|s| s.iter().copied().collect()).collect()
+}
+
+/// True when every element of strictly ascending `t` appears in strictly ascending `s`.
+fn is_subset_sorted(t: &[usize], s: &[usize]) -> bool {
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < t.len() && j < s.len() {
+        if t[i] == s[j] {
+            i += 1;
+            j += 1;
+        } else if t[i] > s[j] {
+            j += 1;
+        } else {
+            return false;
+        }
+    }
+    i == t.len()
+}
+
+fn sort_dedup_sets(sets: &mut Vec<Vec<usize>>) {
+    sets.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+    sets.dedup();
+}
+
+/// Force every singleton `[r]` into the cover and drop every set that contains `r`.
+fn unit_propagate_vecs(sets: &mut Vec<Vec<usize>>) -> usize {
+    let mut forced = 0usize;
+    while let Some(pos) = sets.iter().position(|s| s.len() == 1) {
+        let root = sets[pos][0];
+        forced += 1;
+        sets.retain(|s| !s.contains(&root));
+    }
+    forced
+}
+
+/// Sort, drop duplicates, then drop every set that strictly contains a shorter set.
+fn eliminate_supersets_vecs(sets: &mut Vec<Vec<usize>>) {
+    sort_dedup_sets(sets);
+    let snapshot = sets.clone();
+    let mut kept = Vec::with_capacity(snapshot.len());
+    for (i, s) in snapshot.iter().enumerate() {
+        let dominated = snapshot[..i]
+            .iter()
+            .any(|t| t.len() < s.len() && is_subset_sorted(t, s));
+        if !dominated {
+            kept.push(s.clone());
+        }
+    }
+    *sets = kept;
+}
+
+/// Drop twin roots and roots whose cover is a strict subset of a longer kept cover.
+fn eliminate_dominated_roots(sets: &mut Vec<Vec<usize>>) -> bool {
+    let mut covers: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (i, set) in sets.iter().enumerate() {
+        for &root in set {
+            covers.entry(root).or_default().push(i);
+        }
+    }
+    if covers.is_empty() {
+        return false;
+    }
+    let mut unique_by_cover: BTreeMap<Vec<usize>, usize> = BTreeMap::new();
+    for (&root, cover) in &covers {
+        unique_by_cover.entry(cover.clone()).or_insert(root);
+    }
+    let mut unique: Vec<(usize, Vec<usize>)> = unique_by_cover
+        .into_iter()
+        .map(|(cover, root)| (root, cover))
+        .collect();
+    unique.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
+    let mut kept_covers: Vec<Vec<usize>> = Vec::new();
+    let mut keep_roots: BTreeSet<usize> = BTreeSet::new();
+    for (root, cover) in unique {
+        let dominated = kept_covers
+            .iter()
+            .any(|longer| longer.len() > cover.len() && is_subset_sorted(&cover, longer));
+        if !dominated {
+            keep_roots.insert(root);
+            kept_covers.push(cover);
+        }
+    }
+    let drop_any = covers.keys().any(|root| !keep_roots.contains(root));
+    if !drop_any {
+        return false;
+    }
+    for set in sets.iter_mut() {
+        set.retain(|root| keep_roots.contains(root));
+    }
+    sort_dedup_sets(sets);
+    true
+}
+
+/// Exact kernelization to a fixed point. Returns the number of forced roots.
+fn reduce_hitting_set(sets: &mut Vec<Vec<usize>>) -> usize {
+    let mut forced = 0usize;
+    loop {
+        let before = sets.clone();
+        forced += unit_propagate_vecs(sets);
+        eliminate_supersets_vecs(sets);
+        eliminate_dominated_roots(sets);
+        if *sets == before {
+            break;
+        }
+    }
+    forced
+}
+
+fn common_hitting_root_vecs(sets: &[Vec<usize>]) -> Option<usize> {
+    let first = sets.first()?;
+    first
+        .iter()
+        .copied()
+        .find(|&root| sets.iter().all(|s| s.binary_search(&root).is_ok()))
+}
+
+fn root_frequency_vecs(sets: &[Vec<usize>]) -> BTreeMap<usize, usize> {
+    let mut freq: BTreeMap<usize, usize> = BTreeMap::new();
+    for set in sets {
+        for &root in set {
+            *freq.entry(root).or_insert(0) += 1;
+        }
+    }
+    freq
+}
+
+/// Greedy hitting set used only as an initial upper bound.
+fn greedy_hitting_set_size_vecs(sets: &[Vec<usize>]) -> usize {
+    let mut remaining = sets.to_vec();
     let mut k = 0usize;
     while !remaining.is_empty() {
-        let mut counts: BTreeMap<usize, usize> = BTreeMap::new();
-        for set in &remaining {
-            for &root in set {
-                *counts.entry(root).or_insert(0) += 1;
-            }
-        }
+        let freq = root_frequency_vecs(&remaining);
         let mut best_root = None;
         let mut best_count = 0usize;
-        for (&root, &count) in &counts {
+        for (&root, &count) in &freq {
             if count > best_count {
                 best_count = count;
                 best_root = Some(root);
@@ -893,113 +1003,197 @@ fn greedy_hitting_set_size(sets: &BTreeSet<BTreeSet<usize>>) -> usize {
     k
 }
 
-/// Each chosen root hits at most `max_freq` sets, so `ceil(n / max_freq)` is admissible.
-fn hitting_set_lower_bound(sets: &BTreeSet<BTreeSet<usize>>) -> usize {
-    let mut freq: BTreeMap<usize, usize> = BTreeMap::new();
-    for set in sets {
-        for &root in set {
-            *freq.entry(root).or_insert(0) += 1;
+/// Pack pairwise-disjoint sets in ascending length order.
+fn disjoint_packing_lb(sets: &[Vec<usize>]) -> usize {
+    let mut order: Vec<usize> = (0..sets.len()).collect();
+    order.sort_by(|&i, &j| sets[i].len().cmp(&sets[j].len()).then_with(|| i.cmp(&j)));
+    let mut used: BTreeSet<usize> = BTreeSet::new();
+    let mut packed = 0usize;
+    for i in order {
+        if sets[i].iter().all(|root| !used.contains(root)) {
+            packed += 1;
+            used.extend(sets[i].iter().copied());
         }
     }
+    packed
+}
+
+/// Admissible lower bound: frequency ceiling and disjoint packing.
+fn hitting_set_lb_vecs(sets: &[Vec<usize>]) -> usize {
+    if sets.is_empty() {
+        return 0;
+    }
+    let freq = root_frequency_vecs(sets);
     let max_freq = freq.values().copied().max().unwrap_or(0);
-    sets.len().div_ceil(max_freq.max(1))
+    let freq_lb = sets.len().div_ceil(max_freq.max(1));
+    freq_lb.max(disjoint_packing_lb(sets))
 }
 
-/// Drop every set that strictly contains another remaining set.
-fn remove_supersets(sets: &mut BTreeSet<BTreeSet<usize>>) {
-    let snapshot: Vec<BTreeSet<usize>> = sets.iter().cloned().collect();
-    sets.retain(|s| !snapshot.iter().any(|t| t != s && t.is_subset(s)));
-}
-
-/// Split `sets` into components: two sets that share a root stay together.
-fn hitting_set_components(sets: &BTreeSet<BTreeSet<usize>>) -> Vec<BTreeSet<BTreeSet<usize>>> {
-    let items: Vec<BTreeSet<usize>> = sets.iter().cloned().collect();
-    let n = items.len();
+/// Split sets that share no root. Each root unions the sets that contain it.
+fn hitting_set_components_vecs(sets: &[Vec<usize>]) -> Vec<Vec<Vec<usize>>> {
+    let n = sets.len();
+    if n == 0 {
+        return Vec::new();
+    }
     let mut uf = UnionFind::new(n);
-    for i in 0..n {
-        for j in (i + 1)..n {
-            if !items[i].is_disjoint(&items[j]) {
+    let mut first: BTreeMap<usize, usize> = BTreeMap::new();
+    for (i, set) in sets.iter().enumerate() {
+        for &root in set {
+            if let Some(&j) = first.get(&root) {
                 uf.union(i, j);
+            } else {
+                first.insert(root, i);
             }
         }
     }
-    let mut groups: BTreeMap<usize, BTreeSet<BTreeSet<usize>>> = BTreeMap::new();
-    for (i, item) in items.into_iter().enumerate() {
-        groups.entry(uf.find(i)).or_default().insert(item);
+    let mut groups: BTreeMap<usize, Vec<Vec<usize>>> = BTreeMap::new();
+    for (i, set) in sets.iter().enumerate() {
+        groups.entry(uf.find(i)).or_default().push(set.clone());
     }
     groups.into_values().collect()
 }
 
-fn branch_smallest_set(sets: &BTreeSet<BTreeSet<usize>>, chosen: usize, best: &mut usize) {
-    if sets.is_empty() {
-        *best = chosen;
+fn exclude_root_from_sets(sets: &mut [Vec<usize>], root: usize) -> bool {
+    let mut emptied = false;
+    for set in sets.iter_mut() {
+        set.retain(|&r| r != root);
+        if set.is_empty() {
+            emptied = true;
+        }
+    }
+    emptied
+}
+
+fn branch_exact(sets: &[Vec<usize>], chosen: usize, best: &mut usize) {
+    if chosen >= *best {
         return;
     }
-    if chosen + 1 >= *best {
+    let mut work = sets.to_vec();
+    let forced = reduce_hitting_set(&mut work);
+    let cur = chosen + forced;
+    if cur >= *best {
         return;
     }
-    if common_hitting_root(sets).is_some() {
-        *best = chosen + 1;
+    if work.is_empty() {
+        *best = cur;
         return;
     }
-    if chosen + 2 >= *best {
+    if cur + 1 >= *best {
         return;
     }
-    if chosen + hitting_set_lower_bound(sets) >= *best {
+    if common_hitting_root_vecs(&work).is_some() {
+        *best = cur + 1;
         return;
     }
-    let Some(smallest) = sets
+    if cur + 2 >= *best {
+        return;
+    }
+    let comps = hitting_set_components_vecs(&work);
+    if comps.len() > 1 {
+        let lbs: Vec<usize> = comps.iter().map(|c| hitting_set_lb_vecs(c)).collect();
+        let total_lb: usize = lbs.iter().copied().sum();
+        if cur + total_lb >= *best {
+            return;
+        }
+        let mut sum = cur;
+        for (i, comp) in comps.into_iter().enumerate() {
+            let rem_lb: usize = lbs[i + 1..].iter().copied().sum();
+            if sum + rem_lb >= *best {
+                return;
+            }
+            let slack = best.saturating_sub(sum + rem_lb);
+            let k = exact_solve_component_bounded(comp, slack);
+            sum += k;
+            if sum + rem_lb >= *best {
+                return;
+            }
+        }
+        if sum < *best {
+            *best = sum;
+        }
+        return;
+    }
+    let lb = hitting_set_lb_vecs(&work);
+    if cur + lb >= *best {
+        return;
+    }
+    let Some(smallest) = work
         .iter()
         .min_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)))
     else {
         return;
     };
-    let candidates: Vec<usize> = smallest.iter().copied().collect();
-    for root in candidates {
-        let next: BTreeSet<BTreeSet<usize>> = sets
+    let freq = root_frequency_vecs(&work);
+    let mut candidates = smallest.clone();
+    candidates.sort_by(|a, b| {
+        freq.get(b)
+            .copied()
+            .unwrap_or(0)
+            .cmp(&freq.get(a).copied().unwrap_or(0))
+            .then_with(|| a.cmp(b))
+    });
+    let mut remaining = work;
+    for (i, &root) in candidates.iter().enumerate() {
+        if i > 0 && exclude_root_from_sets(&mut remaining, candidates[i - 1]) {
+            break;
+        }
+        let next: Vec<Vec<usize>> = remaining
             .iter()
-            .filter(|s| !s.contains(&root))
+            .filter(|s| s.binary_search(&root).is_err())
             .cloned()
             .collect();
-        branch_smallest_set(&next, chosen + 1, best);
+        branch_exact(&next, cur + 1, best);
+        if cur + 1 >= *best || cur + lb >= *best {
+            return;
+        }
     }
 }
 
-/// Exact minimum hitting set. Order-independent over ports, layers, and root IDs.
-fn exact_min_hitting_set_size(sets: &BTreeSet<BTreeSet<usize>>) -> usize {
-    let mut best = greedy_hitting_set_size(sets);
-    branch_smallest_set(sets, 0, &mut best);
+/// Exact hitting set of one component, searching only for sizes below `slack`.
+fn exact_solve_component_bounded(comp: Vec<Vec<usize>>, slack: usize) -> usize {
+    if slack == 0 {
+        let mut work = comp;
+        let forced = reduce_hitting_set(&mut work);
+        return if work.is_empty() { forced } else { 1 };
+    }
+    let mut reduced = comp.clone();
+    let forced = reduce_hitting_set(&mut reduced);
+    if reduced.is_empty() {
+        return forced;
+    }
+    if common_hitting_root_vecs(&reduced).is_some() {
+        return forced + 1;
+    }
+    let greedy = forced + greedy_hitting_set_size_vecs(&reduced);
+    let mut best = greedy.min(slack);
+    if best == 0 {
+        best = slack;
+    }
+    branch_exact(&comp, 0, &mut best);
     best
 }
 
-fn min_hitting_set_component(sets: &BTreeSet<BTreeSet<usize>>) -> usize {
+/// Exact minimum hitting set. Order-independent over ports, layers, and root IDs.
+fn min_hitting_set_size(sets: &BTreeSet<BTreeSet<usize>>) -> usize {
     if sets.is_empty() {
         return 0;
     }
     if common_hitting_root(sets).is_some() {
         return 1;
     }
-    if sets.len() > 24 {
-        return greedy_hitting_set_size(sets);
+    let vecs = sets_to_vecs(sets);
+    let mut reduced = vecs.clone();
+    let forced = reduce_hitting_set(&mut reduced);
+    if reduced.is_empty() {
+        return forced;
     }
-    exact_min_hitting_set_size(sets)
-}
-
-fn min_hitting_set_size(sets: &BTreeSet<BTreeSet<usize>>) -> usize {
-    let mut remaining = sets.clone();
-    let k = unit_propagate_hitting_set(&mut remaining);
-    if remaining.is_empty() {
-        return k;
+    if common_hitting_root_vecs(&reduced).is_some() {
+        return forced + 1;
     }
-    remove_supersets(&mut remaining);
-    if remaining.is_empty() {
-        return k;
-    }
-    let mut total = k;
-    for component in hitting_set_components(&remaining) {
-        total += min_hitting_set_component(&component);
-    }
-    total
+    let greedy = forced + greedy_hitting_set_size_vecs(&reduced);
+    let mut best = greedy.max(forced + 1);
+    branch_exact(&vecs, 0, &mut best);
+    best
 }
 
 /// Minimum conductor roots that hit every wired port. A port never joins two roots.
@@ -1303,5 +1497,35 @@ mod missing_links_from_port_roots_tests {
             roots(&[10, 12]),
         ];
         assert_eq!(missing_links_from_port_roots(&sets, 0), 3);
+    }
+
+    fn odd_cycle_25(shift: usize) -> Vec<BTreeSet<usize>> {
+        (0..25)
+            .map(|i| {
+                let a = (i + shift) % 25;
+                let b = (i + 1 + shift) % 25;
+                roots(&[a, b])
+            })
+            .collect()
+    }
+
+    #[test]
+    fn irreducible_odd_cycle_needs_twelve_missing_links() {
+        let forward = odd_cycle_25(0);
+        assert_eq!(missing_links_from_port_roots(&forward, 0), 12);
+        let mut reversed = forward.clone();
+        reversed.reverse();
+        assert_eq!(missing_links_from_port_roots(&reversed, 0), 12);
+        for shift in 1..25 {
+            let shifted = odd_cycle_25(shift);
+            assert_eq!(
+                missing_links_from_port_roots(&shifted, 0),
+                12,
+                "25-cycle hitting set must stay 12 after root shift {shift}"
+            );
+            let mut shifted_rev = shifted;
+            shifted_rev.reverse();
+            assert_eq!(missing_links_from_port_roots(&shifted_rev, 0), 12);
+        }
     }
 }

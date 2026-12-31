@@ -3565,3 +3565,172 @@ fn split_y22_layer_bridge_with_via_certifies() {
         }
     }
 }
+
+#[derive(Clone, Copy)]
+enum TwentyFivePortSegOrder {
+    Original,
+    SwapFirstTwo,
+    Reversed,
+}
+
+fn twenty_five_port_three_layer_fixture(
+    order: TwentyFivePortSegOrder,
+) -> (PortGraph, RoutedDiagram) {
+    let mut nodes = Vec::new();
+    let mut ports = Vec::new();
+    let mut placed_nodes = Vec::new();
+    let mut placed_ports = Vec::new();
+    let mut port_ids = Vec::new();
+    for i in 0..25u32 {
+        let x = 10 * i as i32;
+        nodes.push(NodeSpec {
+            id: i,
+            parent_id: u32::MAX,
+            width: 8,
+            height: 6,
+            kind: 0,
+            depth_priority: 1,
+        });
+        ports.push(PortSpec {
+            id: i + 1,
+            node_id: i,
+            side: Side::North,
+            offset: 4,
+            group_id: 1,
+            fixed_order: true,
+        });
+        placed_nodes.push(PlacedNode {
+            id: i,
+            parent_id: u32::MAX,
+            x,
+            y: 22,
+            w: 8,
+            h: 6,
+            kind: 0,
+            rank_score: 0,
+        });
+        placed_ports.push(PlacedPort {
+            id: i + 1,
+            node_id: i,
+            group_id: 1,
+            side: Side::North,
+            flags: 1,
+            offset: 4,
+            x: 4 + 10 * i as i32,
+            y: 22,
+        });
+        port_ids.push(i + 1);
+    }
+    let mut segments = vec![
+        WireSegment {
+            x0: 64,
+            y0: 22,
+            x1: 184,
+            y1: 22,
+            net_id: 0,
+            layer: 1,
+            flags: 0,
+        },
+        WireSegment {
+            x0: 4,
+            y0: 22,
+            x1: 124,
+            y1: 22,
+            net_id: 0,
+            layer: 0,
+            flags: 0,
+        },
+        WireSegment {
+            x0: 134,
+            y0: 22,
+            x1: 244,
+            y1: 22,
+            net_id: 0,
+            layer: 0,
+            flags: 0,
+        },
+    ];
+    for i in 0..25 {
+        let x = 4 + 10 * i;
+        segments.push(WireSegment {
+            x0: x,
+            y0: 22,
+            x1: x,
+            y1: 21,
+            net_id: 0,
+            layer: 2,
+            flags: 0,
+        });
+    }
+    match order {
+        TwentyFivePortSegOrder::Original => {}
+        TwentyFivePortSegOrder::SwapFirstTwo => segments.swap(0, 1),
+        TwentyFivePortSegOrder::Reversed => segments.reverse(),
+    }
+    let graph = PortGraph {
+        nodes,
+        ports,
+        nets: vec![NetSpec {
+            id: 0,
+            port_ids: port_ids.clone(),
+            kind: 0,
+            preferred_layer: 0,
+        }],
+    };
+    let diagram = RoutedDiagram {
+        flags: 0,
+        route_mode: RouteMode::BusRail,
+        layer_count: 3,
+        tile_size_m: 1.0,
+        target_aspect_ratio: 0.0,
+        bounds_w: 256,
+        bounds_h: 32,
+        crossing_count: 0,
+        nodes: placed_nodes,
+        ports: placed_ports,
+        nets: vec![RoutedNet {
+            net_id: 0,
+            kind: 0,
+            layer: 0,
+            seg_start: 0,
+            seg_count: segments.len() as u32,
+            port_ids,
+        }],
+        segments,
+        vias: Vec::new(),
+        cells: Vec::new(),
+        pyramid: TilePyramid {
+            max_zoom: 0,
+            tiles: Vec::new(),
+        },
+    };
+    (graph, diagram)
+}
+
+fn assert_twenty_five_port_uncertified(cert: &sub_orthoroute_core::CertificateReport) {
+    assert!(!cert.certified, "{cert:?}");
+    assert_eq!(cert.missing_links, 1, "{cert:?}");
+    assert_eq!(cert.unintended_shorts, 0, "{cert:?}");
+    assert_eq!(cert.node_overlaps, 0, "{cert:?}");
+    assert_eq!(cert.illegal_shared_segments, 0, "{cert:?}");
+    assert_eq!(cert.dangling_stubs, 0, "{cert:?}");
+    assert_eq!(cert.wire_node_hits, 0, "{cert:?}");
+}
+
+#[test]
+fn twenty_five_port_three_layer_missing_links_ignore_segment_order() {
+    for order in [
+        TwentyFivePortSegOrder::Original,
+        TwentyFivePortSegOrder::SwapFirstTwo,
+        TwentyFivePortSegOrder::Reversed,
+    ] {
+        let (g, d) = twenty_five_port_three_layer_fixture(order);
+        assert_twenty_five_port_uncertified(&verify_connectivity(&g, &d));
+        assert_twenty_five_port_uncertified(&verify_routed_diagram(&d));
+
+        let bytes = encode_sor1(&d).expect("25-port three-layer diagram must encode");
+        let decoded = decode_sor1(&bytes).expect("25-port three-layer SOR1 must decode");
+        assert_twenty_five_port_uncertified(&verify_connectivity(&g, &decoded));
+        assert_twenty_five_port_uncertified(&verify_routed_diagram(&decoded));
+    }
+}
