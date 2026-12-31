@@ -167,6 +167,9 @@ impl<'a> Parser<'a> {
                 return Err("expected colon");
             }
             self.i += 1;
+            if items.iter().any(|(k, _)| k == &key) {
+                return Err("duplicate object key");
+            }
             items.push((key, self.value()?));
             match self.peek() {
                 Some(b',') => {
@@ -557,5 +560,21 @@ mod tests {
         assert_eq!(layers_only.layer_count, 2);
         let count_only = parse_opts(&Parser::new(r#"{"layer_count":2}"#).parse().unwrap()).unwrap();
         assert_eq!(count_only.layer_count, 2);
+    }
+
+    #[test]
+    fn rejects_duplicate_object_keys() {
+        assert_eq!(
+            Parser::new(r#"{"layers":2,"layers":256}"#)
+                .parse()
+                .unwrap_err(),
+            "duplicate object key"
+        );
+        assert_eq!(
+            Parser::new(r#"{"layer_count":2,"layer_count":"bad"}"#)
+                .parse()
+                .unwrap_err(),
+            "duplicate object key"
+        );
     }
 }

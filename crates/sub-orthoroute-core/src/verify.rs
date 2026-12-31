@@ -714,6 +714,54 @@ fn own_net_missing(
     own_port_missing(diagram.layer_count, port_ids, port_xy, &point_id, &mut uf)
 }
 
+fn segment_covers_xy(s: &crate::WireSegment, x: i32, y: i32) -> bool {
+    if s.y0 == s.y1 {
+        s.y0 == y && x >= s.x0.min(s.x1) && x <= s.x0.max(s.x1)
+    } else if s.x0 == s.x1 {
+        s.x0 == x && y >= s.y0.min(s.y1) && y <= s.y0.max(s.y1)
+    } else {
+        false
+    }
+}
+
+fn owned_layer_root(
+    diagram: &RoutedDiagram,
+    segs: &[usize],
+    vias: &[usize],
+    point_id: &BTreeMap<(i32, i32, u8), usize>,
+    uf: &mut UnionFind,
+    pt: (i32, i32, u8),
+) -> Option<usize> {
+    let (x, y, layer) = pt;
+    let mut touches = false;
+    let mut interior_root = None;
+    for &i in segs {
+        let s = &diagram.segments[i];
+        if s.layer == layer && segment_covers_xy(s, x, y) {
+            touches = true;
+            if interior_root.is_none() {
+                interior_root = point_id.get(&(s.x0, s.y0, s.layer)).copied();
+            }
+        }
+    }
+    if !touches {
+        for &i in vias {
+            let v = &diagram.vias[i];
+            if v.x == x && v.y == y && (v.from_layer == layer || v.to_layer == layer) {
+                touches = true;
+                break;
+            }
+        }
+    }
+    if !touches {
+        return None;
+    }
+    if let Some(&id) = point_id.get(&pt) {
+        return Some(uf.find(id));
+    }
+    interior_root.map(|id| uf.find(id))
+}
+
 fn own_port_missing(
     layer_count: u8,
     port_ids: &[u32],
@@ -776,15 +824,26 @@ pub fn verify_connectivity(graph: &PortGraph, diagram: &RoutedDiagram) -> Certif
 
     let (point_id, mut uf) = build_geom_conn(&diagram.segments, &diagram.vias);
 
+    let mut segs_by_net: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+    for (i, s) in diagram.segments.iter().enumerate() {
+        segs_by_net.entry(s.net_id).or_default().push(i);
+    }
+    let mut vias_by_net: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+    for (i, v) in diagram.vias.iter().enumerate() {
+        vias_by_net.entry(v.net_id).or_default().push(i);
+    }
+
     let mut port_roots: BTreeMap<u32, usize> = BTreeMap::new();
     let mut dangling_stubs = bad_ports;
     let port_xy: BTreeMap<u32, (i32, i32)> =
         diagram.ports.iter().map(|p| (p.id, (p.x, p.y))).collect();
     let mut port_used_by_net: BTreeSet<u32> = BTreeSet::new();
+    let mut port_net: BTreeMap<u32, u32> = BTreeMap::new();
     for net in &graph.nets {
         if net.port_ids.len() >= 2 {
             for &pid in &net.port_ids {
                 port_used_by_net.insert(pid);
+                port_net.entry(pid).or_insert(net.id);
             }
         }
     }
@@ -793,22 +852,20 @@ pub fn verify_connectivity(graph: &PortGraph, diagram: &RoutedDiagram) -> Certif
             dangling_stubs += 1;
             continue;
         };
+        let Some(&net_id) = port_net.get(&pid) else {
+            dangling_stubs += 1;
+            continue;
+        };
+        let empty: &[usize] = &[];
+        let segs = segs_by_net.get(&net_id).map(Vec::as_slice).unwrap_or(empty);
+        let vias = vias_by_net.get(&net_id).map(Vec::as_slice).unwrap_or(empty);
         let found = (0..diagram.layer_count)
-            .find_map(|l| point_id.get(&(px, py, l)).copied().map(|id| uf.find(id)));
+            .find_map(|l| owned_layer_root(diagram, segs, vias, &point_id, &mut uf, (px, py, l)));
         if let Some(root) = found {
             port_roots.insert(pid, root);
         } else {
             dangling_stubs += 1;
         }
-    }
-
-    let mut segs_by_net: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
-    for (i, s) in diagram.segments.iter().enumerate() {
-        segs_by_net.entry(s.net_id).or_default().push(i);
-    }
-    let mut vias_by_net: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
-    for (i, v) in diagram.vias.iter().enumerate() {
-        vias_by_net.entry(v.net_id).or_default().push(i);
     }
 
     let mut missing_links = bad_nets;
@@ -838,33 +895,29 @@ pub fn verify_connectivity(graph: &PortGraph, diagram: &RoutedDiagram) -> Certif
         );
         missing_links += global_missing.max(own_missing);
 
-        // Claim every distinct global component touched by this net: every
-        // layer at every port, every owned segment, and every owned via.
+        // Claim every distinct global component touched by this net's own
+        // segments and vias. Port coordinates are not a layer-blind claim.
         let mut net_roots_seen: BTreeSet<usize> = BTreeSet::new();
-        for &pid in &net.port_ids {
-            let Some(&(px, py)) = port_xy.get(&pid) else {
-                continue;
-            };
-            for l in 0..diagram.layer_count {
-                if let Some(&id) = point_id.get(&(px, py, l)) {
+        if let Some(list) = segs_by_net.get(&net.id) {
+            for &i in list {
+                let s = &diagram.segments[i];
+                if let Some(&id) = point_id.get(&(s.x0, s.y0, s.layer)) {
+                    net_roots_seen.insert(uf.find(id));
+                }
+                if let Some(&id) = point_id.get(&(s.x1, s.y1, s.layer)) {
                     net_roots_seen.insert(uf.find(id));
                 }
             }
         }
-        for s in &diagram.segments {
-            if s.net_id != net.id {
-                continue;
-            }
-            if let Some(&id) = point_id.get(&(s.x0, s.y0, s.layer)) {
-                net_roots_seen.insert(uf.find(id));
-            }
-        }
-        for v in &diagram.vias {
-            if v.net_id != net.id {
-                continue;
-            }
-            if let Some(&id) = point_id.get(&(v.x, v.y, v.from_layer)) {
-                net_roots_seen.insert(uf.find(id));
+        if let Some(list) = vias_by_net.get(&net.id) {
+            for &i in list {
+                let v = &diagram.vias[i];
+                if let Some(&id) = point_id.get(&(v.x, v.y, v.from_layer)) {
+                    net_roots_seen.insert(uf.find(id));
+                }
+                if let Some(&id) = point_id.get(&(v.x, v.y, v.to_layer)) {
+                    net_roots_seen.insert(uf.find(id));
+                }
             }
         }
         for r in net_roots_seen {

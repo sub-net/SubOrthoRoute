@@ -3044,9 +3044,9 @@ fn crossing_grid_128() -> (PortGraph, RoutedDiagram) {
     for j in 0..128 {
         segments.push(WireSegment {
             x0: j,
-            y0: 0,
+            y0: -1,
             x1: j,
-            y1: 127,
+            y1: 128,
             net_id: 0,
             layer: 0,
             flags: 0,
@@ -3204,4 +3204,67 @@ fn crossing_grid_128_certifies_quickly_in_debug() {
     let decoded = decode_sor1(&bytes).expect("128x128 crossing grid must decode");
     assert!(verify_connectivity(&g, &decoded).certified);
     assert!(verify_routed_diagram(&decoded).certified);
+}
+
+fn layered_port_pass_diagram(net0_layer: u8, net1_layer: u8, split: bool) -> RoutedDiagram {
+    let mut d = crossing_diagram();
+    d.layer_count = 2;
+    d.crossing_count = 0;
+    for s in &mut d.segments {
+        s.layer = if s.net_id == 0 {
+            net0_layer
+        } else {
+            net1_layer
+        };
+    }
+    d.nets[0].layer = net0_layer;
+    d.nets[1].layer = net1_layer;
+    d.segments[0].y1 = 22;
+    d.segments[1].y0 = 22;
+    d.segments[1].y1 = 22;
+    d.segments[2].y0 = 22;
+    if split {
+        let horiz = d.segments[1];
+        d.segments[1] = WireSegment { x1: 14, ..horiz };
+        d.segments.insert(
+            2,
+            WireSegment {
+                x0: 14,
+                y0: 22,
+                x1: 24,
+                y1: 22,
+                net_id: 0,
+                layer: net0_layer,
+                flags: 0,
+            },
+        );
+        d.nets[0].seg_count = 4;
+        d.nets[1].seg_start = 4;
+        d.nets[1].seg_count = 1;
+    }
+    d
+}
+
+fn assert_certified_clean(cert: &sub_orthoroute_core::CertificateReport) {
+    assert!(cert.certified, "{cert:?}");
+    assert_eq!(cert.unintended_shorts, 0, "{cert:?}");
+    assert_eq!(cert.missing_links, 0, "{cert:?}");
+    assert_eq!(cert.dangling_stubs, 0, "{cert:?}");
+}
+
+#[test]
+fn layered_port_pass_is_subdivision_invariant() {
+    let g = crossing_graph();
+    for (net0_layer, net1_layer) in [(1u8, 0u8), (0, 1)] {
+        for split in [false, true] {
+            let d = layered_port_pass_diagram(net0_layer, net1_layer, split);
+            assert_certified_clean(&verify_connectivity(&g, &d));
+            assert_certified_clean(&verify_routed_diagram(&d));
+
+            let bytes = encode_sor1(&d).expect("layered port pass must encode");
+            let decoded = decode_sor1(&bytes).expect("layered port pass SOR1 must decode");
+            assert_certified_clean(&verify_connectivity(&g, &decoded));
+            assert_certified_clean(&verify_routed_diagram(&decoded));
+        }
+    }
 }
