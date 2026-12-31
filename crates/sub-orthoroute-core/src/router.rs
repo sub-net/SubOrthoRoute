@@ -212,9 +212,6 @@ fn connect_escape_to_trunk(
     let try_col = |x: i32, v_layer: u8| -> bool {
         !column_hits_node(nodes, x, sy, trunk_y)
             && free_v(buf.used_v, x, v_layer, sy, trunk_y, net_id)
-            && (sy == trunk_y
-                || free_h(buf.used_h, trunk_y, h_layer, sx.min(x), sx.max(x), net_id)
-                || x == sx)
     };
 
     let mut chosen_x = sx;
@@ -484,10 +481,20 @@ pub fn layout_and_route(
                     let esc = escape_point(p);
                     let stub_layer = if p.y == esc.1 { base_layer } else { vert_layer };
                     push_seg(&mut buf, p.x, p.y, esc.0, esc.1, net.id, stub_layer, is_bus);
-                    let chosen = connect_escape_to_trunk(
+                    let chosen = match connect_escape_to_trunk(
                         &mut buf, &nodes, esc, trunk_y, net.id, base_layer, vert_layer, is_bus,
                         layers, stub_layer,
-                    )?;
+                    ) {
+                        Ok(x) => x,
+                        Err(_) => {
+                            let path = crate::cdt::route_ortho_avoid(esc, (esc.0, trunk_y), &nodes);
+                            emit_polyline(&mut buf, &path, net.id, base_layer, vert_layer, is_bus);
+                            if vert_layer != base_layer {
+                                push_via(&mut buf, esc.0, trunk_y, net.id, vert_layer, base_layer);
+                            }
+                            esc.0
+                        }
+                    };
                     min_tx = min_tx.min(chosen);
                     max_tx = max_tx.max(chosen);
                 }

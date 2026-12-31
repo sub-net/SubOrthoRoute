@@ -13,6 +13,8 @@ pub mod layout;
 pub mod pyramid;
 pub mod router;
 pub mod simd;
+
+pub use crc32c::crc32c_scalar;
 pub mod sor1;
 pub mod verify;
 

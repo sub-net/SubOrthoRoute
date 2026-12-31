@@ -254,19 +254,72 @@ fn main() {
             let tv = Instant::now();
             let cert = verify_connectivity(&g, &diag);
             let v_ms = tv.elapsed().as_secs_f64() * 1000.0;
-            if json {
-                println!(
-                    "{{\"nodes\":120,\"bus_rail_ms\":{ms:.2},\"verify_ms\":{v_ms:.2},\"certified\":{},\"segs\":{},\"vias\":{}}}",
-                    cert.certified,
-                    diag.segments.len(),
-                    diag.vias.len()
-                );
-            } else {
+            if !json {
                 println!(
                     "nodes=120 bus_rail: {ms:.2} ms | verify: {v_ms:.2} ms | certified={} segs={} vias={}",
                     cert.certified,
                     diag.segments.len(),
                     diag.vias.len()
+                );
+            }
+
+            let bytes = encode_sor1(&diag).unwrap_or_else(|e| die(&e.to_string()));
+            let td = Instant::now();
+            let decoded = decode_sor1(&bytes).unwrap_or_else(|e| die(&e.to_string()));
+            let decode_ms = td.elapsed().as_secs_f64() * 1000.0;
+
+            let tc = Instant::now();
+            let crc = sub_orthoroute_core::crc32c(&bytes);
+            let crc_ms = tc.elapsed().as_secs_f64() * 1000.0;
+
+            let sleeve = layout_and_route(
+                &synth_graph(24),
+                &RouteOptions {
+                    mode: RouteMode::CdtSleeve,
+                    layer_count: 2,
+                    ..RouteOptions::default()
+                },
+            )
+            .unwrap_or_else(|e| die(&e.to_string()));
+            let ts = Instant::now();
+            let sleeve_cert = verify_connectivity(&synth_graph(24), &sleeve);
+            let sleeve_ms = ts.elapsed().as_secs_f64() * 1000.0;
+
+            let wide = layout_and_route(
+                &synth_graph(64),
+                &RouteOptions {
+                    mode: RouteMode::ChannelGrid,
+                    target_aspect_ratio: 2.0,
+                    ..RouteOptions::default()
+                },
+            )
+            .unwrap_or_else(|e| die(&e.to_string()));
+            let dense = layout_and_route(
+                &synth_graph(48),
+                &RouteOptions {
+                    mode: RouteMode::BusRail,
+                    target_aspect_ratio: 1.0,
+                    ..RouteOptions::default()
+                },
+            )
+            .unwrap_or_else(|e| die(&e.to_string()));
+
+            if json {
+                println!(
+                    "{{\"nodes\":120,\"bus_rail_ms\":{ms:.2},\"verify_ms\":{v_ms:.2},\"certified\":{},\"segs\":{},\"vias\":{},\"crc_ms\":{crc_ms:.3},\"crc\":{crc},\"decode_ms\":{decode_ms:.3},\"sleeve_ms\":{sleeve_ms:.3},\"sleeve_certified\":{},\"wide_segs\":{},\"dense_segs\":{},\"decoded_nodes\":{}}}",
+                    cert.certified,
+                    diag.segments.len(),
+                    diag.vias.len(),
+                    sleeve_cert.certified,
+                    wide.segments.len(),
+                    dense.segments.len(),
+                    decoded.nodes.len()
+                );
+            } else {
+                println!(
+                    "crc: {crc_ms:.3} ms | decode: {decode_ms:.3} ms | sleeve_verify: {sleeve_ms:.3} ms | wide_segs={} dense_segs={}",
+                    wide.segments.len(),
+                    dense.segments.len()
                 );
             }
         }
