@@ -37,35 +37,7 @@ impl UnionFind {
 }
 
 fn node_interior_hit(n: &crate::PlacedNode, x0: i32, y0: i32, x1: i32, y1: i32) -> bool {
-    let nx = n.x;
-    let ny = n.y;
-    let nw = n.w;
-    let nh = n.h;
-    let nx0 = nx as i64;
-    let ny0 = ny as i64;
-    let nx1 = nx0 + nw as i64;
-    let ny1 = ny0 + nh as i64;
-    if x0 == x1 {
-        let x = x0 as i64;
-        if x <= nx0 || x >= nx1 {
-            return false;
-        }
-        let (a, b) = ((y0.min(y1) as i64), (y0.max(y1) as i64));
-        a.max(ny0) < b.min(ny1)
-            && a < ny1
-            && b > ny0
-            && !(b <= ny0 || a >= ny1)
-            && a.max(ny0 + 1) <= b.min(ny1 - 1)
-    } else if y0 == y1 {
-        let y = y0 as i64;
-        if y <= ny0 || y >= ny1 {
-            return false;
-        }
-        let (a, b) = ((x0.min(x1) as i64), (x0.max(x1) as i64));
-        a.max(nx0 + 1) <= b.min(nx1 - 1)
-    } else {
-        true
-    }
+    crate::wire_hits_node_interior(n, x0, y0, x1, y1)
 }
 
 fn count_node_overlaps(diagram: &RoutedDiagram) -> usize {
@@ -129,7 +101,7 @@ fn count_wire_node_hits(diagram: &RoutedDiagram) -> usize {
     hits
 }
 
-/// Rebuild a `PortGraph` from decoded geometry so CLI/FFI verify can recompute the certificate.
+/// Rebuild a `PortGraph` from decoded geometry and serialized net memberships.
 pub fn reconstruct_graph(diagram: &RoutedDiagram) -> PortGraph {
     let nodes = diagram
         .nodes
@@ -158,29 +130,7 @@ pub fn reconstruct_graph(diagram: &RoutedDiagram) -> PortGraph {
 
     let mut nets = Vec::with_capacity(diagram.nets.len());
     for net in &diagram.nets {
-        let start = net.seg_start as usize;
-        let end = start
-            .saturating_add(net.seg_count as usize)
-            .min(diagram.segments.len());
-        let segs = &diagram.segments[start.min(diagram.segments.len())..end];
-        let mut port_ids = Vec::new();
-        for p in &diagram.ports {
-            let touches = segs.iter().any(|s| {
-                let (x0, x1) = (s.x0.min(s.x1), s.x0.max(s.x1));
-                let (y0, y1) = (s.y0.min(s.y1), s.y0.max(s.y1));
-                p.x >= x0
-                    && p.x <= x1
-                    && p.y >= y0
-                    && p.y <= y1
-                    && ((s.y0 == s.y1 && p.y == s.y0) || (s.x0 == s.x1 && p.x == s.x0))
-            }) || diagram
-                .vias
-                .iter()
-                .any(|v| v.net_id == net.net_id && v.x == p.x && v.y == p.y);
-            if touches {
-                port_ids.push(p.id);
-            }
-        }
+        let mut port_ids = net.port_ids.clone();
         port_ids.sort_unstable();
         port_ids.dedup();
         nets.push(NetSpec {
@@ -193,7 +143,7 @@ pub fn reconstruct_graph(diagram: &RoutedDiagram) -> PortGraph {
     PortGraph { nodes, ports, nets }
 }
 
-/// Verify a decoded diagram by reconstructing net membership from geometry.
+/// Verify a decoded diagram against serialized expected net memberships.
 pub fn verify_routed_diagram(diagram: &RoutedDiagram) -> CertificateReport {
     let graph = reconstruct_graph(diagram);
     verify_connectivity(&graph, diagram)

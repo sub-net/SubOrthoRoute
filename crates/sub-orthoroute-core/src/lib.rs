@@ -27,6 +27,43 @@ pub use simd::simd_backend_name;
 pub use sor1::{decode_sor1, encode_sor1, parse_sor1_header, Sor1Header};
 pub use verify::{reconstruct_graph, verify_connectivity, verify_routed_diagram};
 
+/// Inclusive-exclusive node box `[x, x+w) x [y, y+h)` in i64 to avoid overflow.
+#[inline]
+pub(crate) fn node_box(n: &PlacedNode) -> (i64, i64, i64, i64) {
+    let x0 = n.x as i64;
+    let y0 = n.y as i64;
+    (x0, y0, x0 + n.w as i64, y0 + n.h as i64)
+}
+
+/// True when an orthogonal wire crosses the open interior of `n`.
+///
+/// A width-1 or height-1 node has no integer point strictly inside the box, but a
+/// wire that spans the open interval still crosses the interior. Boundary-only
+/// contact, including a stub that ends on a port, is not a hit.
+#[inline]
+pub(crate) fn wire_hits_node_interior(n: &PlacedNode, x0: i32, y0: i32, x1: i32, y1: i32) -> bool {
+    let (nx0, ny0, nx1, ny1) = node_box(n);
+    if x0 == x1 {
+        let x = x0 as i64;
+        if x <= nx0 || x >= nx1 {
+            return false;
+        }
+        let lo = y0.min(y1) as i64;
+        let hi = y0.max(y1) as i64;
+        lo < ny1 && hi > ny0
+    } else if y0 == y1 {
+        let y = y0 as i64;
+        if y <= ny0 || y >= ny1 {
+            return false;
+        }
+        let lo = x0.min(x1) as i64;
+        let hi = x0.max(x1) as i64;
+        lo < nx1 && hi > nx0
+    } else {
+        true
+    }
+}
+
 /// Wire format magic bytes for `SOR1`.
 pub const SOR1_MAGIC: [u8; 4] = *b"SOR1";
 /// Supported `SOR1` format version.
@@ -264,13 +301,18 @@ pub struct PlacedPort {
 }
 
 /// Net output directory record (matches `SOR1` 16-byte net layout).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// `port_ids` is the expected membership list. `SOR1` stores it in a section
+/// after the tile items so decode/verify can check connectivity without
+/// inferring members from leftover wires.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RoutedNet {
     pub net_id: u32,
     pub kind: u8,
     pub layer: u8,
     pub seg_start: u32,
     pub seg_count: u32,
+    pub port_ids: Vec<u32>,
 }
 
 /// Orthogonal wire/bus segment (matches `SOR1` 24-byte segment layout).

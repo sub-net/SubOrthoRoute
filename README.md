@@ -15,7 +15,7 @@ Without `--features simd`, `sub-orthoroute-core` sets `#![forbid(unsafe_code)]`.
 
 ## `SOR1` ports
 
-Each port record is 32 bytes and stores the stable port `id` in the first field. Decode keeps those IDs. Certification runs on the decoded geometry.
+Each port record is 32 bytes and stores the stable port `id` in the first field. Decode keeps those IDs. After the tile items, `SOR1` stores each net's expected port membership list. Certification runs on the decoded geometry and those memberships.
 
 ## License
 

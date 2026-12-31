@@ -1,8 +1,9 @@
 //! Deterministic Delaunay sleeve routing with obstacle exclusion and orthogonal repair.
 
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cmp::Ordering;
 
 use crate::PlacedNode;
 
@@ -139,10 +140,7 @@ fn bowyer_watson(input: &[Pt2]) -> (Vec<Pt2>, Vec<Tri>) {
 
 fn point_in_node_interior(x: i32, y: i32, nodes: &[PlacedNode]) -> bool {
     nodes.iter().any(|n| {
-        let x0 = n.x as i64;
-        let y0 = n.y as i64;
-        let x1 = x0 + n.w as i64;
-        let y1 = y0 + n.h as i64;
+        let (x0, y0, x1, y1) = crate::node_box(n);
         (x as i64) > x0 && (x as i64) < x1 && (y as i64) > y0 && (y as i64) < y1
     })
 }
@@ -151,29 +149,9 @@ fn segment_hits_node(a: (i32, i32), b: (i32, i32), nodes: &[PlacedNode]) -> bool
     if a.0 != b.0 && a.1 != b.1 {
         return true;
     }
-    nodes.iter().any(|n| crate_interior_hit(n, a, b))
-}
-
-fn crate_interior_hit(n: &PlacedNode, a: (i32, i32), b: (i32, i32)) -> bool {
-    let nx0 = n.x as i64;
-    let ny0 = n.y as i64;
-    let nx1 = nx0 + n.w as i64;
-    let ny1 = ny0 + n.h as i64;
-    if a.0 == b.0 {
-        let x = a.0 as i64;
-        if x <= nx0 || x >= nx1 {
-            return false;
-        }
-        let (lo, hi) = (a.1.min(b.1) as i64, a.1.max(b.1) as i64);
-        lo.max(ny0 + 1) <= hi.min(ny1 - 1)
-    } else {
-        let y = a.1 as i64;
-        if y <= ny0 || y >= ny1 {
-            return false;
-        }
-        let (lo, hi) = (a.0.min(b.0) as i64, a.0.max(b.0) as i64);
-        lo.max(nx0 + 1) <= hi.min(nx1 - 1)
-    }
+    nodes
+        .iter()
+        .any(|n| crate::wire_hits_node_interior(n, a.0, a.1, b.0, b.1))
 }
 
 fn ortho_path(raw: &[(i32, i32)]) -> Vec<(i32, i32)> {
@@ -229,22 +207,30 @@ pub fn route_ortho_avoid(
     let (Some(sx), Some(sy), Some(gx), Some(gy)) =
         (xi(start.0), yi(start.1), xi(goal.0), yi(goal.1))
     else {
-        return vec![start, (goal.0, start.1), goal];
+        return bbox_detour(start, goal, nodes);
     };
 
     let cols = xv.len();
     let rows = yv.len();
     let idx = |x: usize, y: usize| y * cols + x;
     let mut prev: BTreeMap<usize, usize> = BTreeMap::new();
-    let mut q = VecDeque::new();
+    let mut dist: BTreeMap<usize, i64> = BTreeMap::new();
+    let mut heap = BinaryHeap::new();
     let start_i = idx(sx, sy);
     let goal_i = idx(gx, gy);
+    dist.insert(start_i, 0);
     prev.insert(start_i, usize::MAX);
-    q.push_back(start_i);
+    heap.push(HeapState {
+        cost: 0,
+        idx: start_i,
+    });
     const DIRS: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
-    while let Some(cur) = q.pop_front() {
+    while let Some(HeapState { cost, idx: cur }) = heap.pop() {
         if cur == goal_i {
             break;
+        }
+        if dist.get(&cur).copied().unwrap_or(i64::MAX) < cost {
+            continue;
         }
         let cx = cur % cols;
         let cy = cur / cols;
@@ -255,9 +241,6 @@ pub fn route_ortho_avoid(
                 continue;
             }
             let ni = idx(nx as usize, ny as usize);
-            if prev.contains_key(&ni) {
-                continue;
-            }
             let a = (xv[cx], yv[cy]);
             let b = (xv[nx as usize], yv[ny as usize]);
             if point_in_node_interior(b.0, b.1, nodes) && b != goal && b != start {
@@ -266,13 +249,21 @@ pub fn route_ortho_avoid(
             if segment_hits_node(a, b, nodes) {
                 continue;
             }
-            prev.insert(ni, cur);
-            q.push_back(ni);
+            let step = (a.0 as i64 - b.0 as i64).abs() + (a.1 as i64 - b.1 as i64).abs();
+            let next = cost.saturating_add(step.max(1));
+            if next < dist.get(&ni).copied().unwrap_or(i64::MAX) {
+                dist.insert(ni, next);
+                prev.insert(ni, cur);
+                heap.push(HeapState {
+                    cost: next,
+                    idx: ni,
+                });
+            }
         }
     }
 
     if !prev.contains_key(&goal_i) {
-        return vec![start, (goal.0, start.1), goal];
+        return bbox_detour(start, goal, nodes);
     }
     let mut chain = Vec::new();
     let mut cur = goal_i;
@@ -284,58 +275,240 @@ pub fn route_ortho_avoid(
     chain
 }
 
-fn sleeve_waypoints(cache: &CdtCache, start_idx: usize, goal_idx: usize) -> Vec<(i32, i32)> {
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct HeapState {
+    cost: i64,
+    idx: usize,
+}
+
+impl Ord for HeapState {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .cost
+            .cmp(&self.cost)
+            .then_with(|| other.idx.cmp(&self.idx))
+    }
+}
+
+impl PartialOrd for HeapState {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn tri_centroid(cache: &CdtCache, ti: usize) -> Pt2 {
+    let t = cache.tris[ti];
+    Pt2 {
+        x: (cache.pts[t.a].x + cache.pts[t.b].x + cache.pts[t.c].x) / 3.0,
+        y: (cache.pts[t.a].y + cache.pts[t.b].y + cache.pts[t.c].y) / 3.0,
+    }
+}
+
+fn dist2(a: Pt2, b: Pt2) -> i64 {
+    let dx = a.x - b.x;
+    let dy = a.y - b.y;
+    libm::round(libm::sqrt(dx * dx + dy * dy) * 1024.0) as i64
+}
+
+fn point_in_tri(p: Pt2, a: Pt2, b: Pt2, c: Pt2) -> bool {
+    let o1 = orient2d(a, b, p);
+    let o2 = orient2d(b, c, p);
+    let o3 = orient2d(c, a, p);
+    let has_neg = o1 < -1e-9 || o2 < -1e-9 || o3 < -1e-9;
+    let has_pos = o1 > 1e-9 || o2 > 1e-9 || o3 > 1e-9;
+    !(has_neg && has_pos)
+}
+
+fn locate_triangle(cache: &CdtCache, p: Pt2) -> usize {
+    for (ti, t) in cache.tris.iter().enumerate() {
+        if point_in_tri(p, cache.pts[t.a], cache.pts[t.b], cache.pts[t.c]) {
+            return ti;
+        }
+    }
+    let mut best = 0usize;
+    let mut best_d = f64::INFINITY;
+    for ti in 0..cache.tris.len() {
+        let c = tri_centroid(cache, ti);
+        let d = (c.x - p.x) * (c.x - p.x) + (c.y - p.y) * (c.y - p.y);
+        if d < best_d {
+            best_d = d;
+            best = ti;
+        }
+    }
+    best
+}
+
+fn triangle_strip(cache: &CdtCache, start_tri: usize, goal_tri: usize) -> Vec<usize> {
     if cache.tris.is_empty() {
         return Vec::new();
     }
-    let start_tri = cache
-        .tris
-        .iter()
-        .position(|t| t.a == start_idx || t.b == start_idx || t.c == start_idx)
-        .unwrap_or(0);
-    let goal_tri = cache
-        .tris
-        .iter()
-        .position(|t| t.a == goal_idx || t.b == goal_idx || t.c == goal_idx)
-        .unwrap_or(start_tri);
-
     let mut prev: BTreeMap<usize, usize> = BTreeMap::new();
-    let mut queue = VecDeque::new();
+    let mut dist: BTreeMap<usize, i64> = BTreeMap::new();
+    let mut heap = BinaryHeap::new();
+    dist.insert(start_tri, 0);
     prev.insert(start_tri, usize::MAX);
-    queue.push_back(start_tri);
-    while let Some(cur) = queue.pop_front() {
+    heap.push(HeapState {
+        cost: 0,
+        idx: start_tri,
+    });
+    while let Some(HeapState { cost, idx: cur }) = heap.pop() {
         if cur == goal_tri {
             break;
         }
+        if dist.get(&cur).copied().unwrap_or(i64::MAX) < cost {
+            continue;
+        }
         let t = cache.tris[cur];
+        let c0 = tri_centroid(cache, cur);
         for (u, v) in [(t.a, t.b), (t.b, t.c), (t.c, t.a)] {
             let key = if u < v { (u, v) } else { (v, u) };
             if let Some(adj) = cache.edge_to_tris.get(&key) {
                 for &nxt in adj {
-                    if let alloc::collections::btree_map::Entry::Vacant(e) = prev.entry(nxt) {
-                        e.insert(cur);
-                        queue.push_back(nxt);
+                    if nxt == cur {
+                        continue;
+                    }
+                    let step = dist2(c0, tri_centroid(cache, nxt)).max(1);
+                    let next = cost.saturating_add(step);
+                    if next < dist.get(&nxt).copied().unwrap_or(i64::MAX) {
+                        dist.insert(nxt, next);
+                        prev.insert(nxt, cur);
+                        heap.push(HeapState {
+                            cost: next,
+                            idx: nxt,
+                        });
                     }
                 }
             }
         }
     }
+    if !prev.contains_key(&goal_tri) {
+        return Vec::new();
+    }
+    let mut chain = Vec::new();
+    let mut cur = goal_tri;
+    while cur != usize::MAX {
+        chain.push(cur);
+        if cur == start_tri {
+            break;
+        }
+        cur = prev[&cur];
+    }
+    chain.reverse();
+    chain
+}
 
+fn shared_edge(cache: &CdtCache, a: usize, b: usize) -> Option<(Pt2, Pt2)> {
+    let ta = cache.tris[a];
+    let tb = cache.tris[b];
+    let va = [ta.a, ta.b, ta.c];
+    let vb = [tb.a, tb.b, tb.c];
+    let mut shared = Vec::new();
+    for &u in &va {
+        if vb.contains(&u) {
+            shared.push(cache.pts[u]);
+        }
+    }
+    if shared.len() == 2 {
+        Some((shared[0], shared[1]))
+    } else {
+        None
+    }
+}
+
+fn funnel_pull(start: Pt2, goal: Pt2, portals: &[(Pt2, Pt2)]) -> Vec<Pt2> {
+    if portals.is_empty() {
+        return vec![start, goal];
+    }
+    let mut pts = vec![start];
+    let mut apex = start;
+    let mut left = portals[0].0;
+    let mut right = portals[0].1;
+    let mut left_i = 0usize;
+    let mut right_i = 0usize;
+    let mut i = 1usize;
+    let mut all = portals.to_vec();
+    all.push((goal, goal));
+    while i < all.len() {
+        let (pl, pr) = all[i];
+        if orient2d(apex, right, pr) <= 0.0 {
+            if apex == right || orient2d(apex, left, pr) > 0.0 {
+                right = pr;
+                right_i = i;
+            } else {
+                pts.push(left);
+                apex = left;
+                i = left_i;
+                left = apex;
+                right = apex;
+                left_i = i;
+                right_i = i;
+                i += 1;
+                continue;
+            }
+        }
+        if orient2d(apex, left, pl) >= 0.0 {
+            if apex == left || orient2d(apex, right, pl) < 0.0 {
+                left = pl;
+                left_i = i;
+            } else {
+                pts.push(right);
+                apex = right;
+                i = right_i;
+                left = apex;
+                right = apex;
+                left_i = i;
+                right_i = i;
+                i += 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if pts.last() != Some(&goal) {
+        pts.push(goal);
+    }
+    pts
+}
+
+fn sleeve_waypoints(cache: &CdtCache, start: (i32, i32), goal: (i32, i32)) -> Vec<(i32, i32)> {
+    if cache.tris.is_empty() {
+        return Vec::new();
+    }
+    let sp = Pt2 {
+        x: start.0 as f64,
+        y: start.1 as f64,
+    };
+    let gp = Pt2 {
+        x: goal.0 as f64,
+        y: goal.1 as f64,
+    };
+    let start_tri = locate_triangle(cache, sp);
+    let goal_tri = locate_triangle(cache, gp);
+    let strip = triangle_strip(cache, start_tri, goal_tri);
+    if strip.len() < 2 {
+        return Vec::new();
+    }
+    let mut portals = Vec::new();
+    for w in strip.windows(2) {
+        if let Some((a, b)) = shared_edge(cache, w[0], w[1]) {
+            // Keep a consistent left/right orientation relative to start->goal.
+            if orient2d(sp, gp, a) >= orient2d(sp, gp, b) {
+                portals.push((a, b));
+            } else {
+                portals.push((b, a));
+            }
+        }
+    }
+    let pulled = funnel_pull(sp, gp, &portals);
     let mut raw = Vec::new();
-    if prev.contains_key(&goal_tri) && start_tri != goal_tri {
-        let mut chain = Vec::new();
-        let mut cur = goal_tri;
-        while cur != usize::MAX && cur != start_tri {
-            chain.push(cur);
-            cur = prev[&cur];
+    for p in pulled.into_iter().skip(1) {
+        let q = (libm::round(p.x) as i32, libm::round(p.y) as i32);
+        if raw.last() != Some(&q) && q != start {
+            raw.push(q);
         }
-        chain.reverse();
-        for ti in chain {
-            let t = cache.tris[ti];
-            let cx = ((cache.pts[t.a].x + cache.pts[t.b].x + cache.pts[t.c].x) / 3.0) as i32;
-            let cy = ((cache.pts[t.a].y + cache.pts[t.b].y + cache.pts[t.c].y) / 3.0) as i32;
-            raw.push((cx, cy));
-        }
+    }
+    if raw.last() == Some(&goal) {
+        raw.pop();
     }
     raw
 }
@@ -349,7 +522,7 @@ pub fn route_cdt_sleeve_ortho(
     let mut nodes = Vec::new();
     // Reconstruct axis-aligned boxes from 4-corner groups when the caller packs them that way.
     if obstacle_corners.len() >= 4 && obstacle_corners.len().is_multiple_of(4) {
-        for chunk in obstacle_corners.chunks_exact(4) {
+        for chunk in obstacle_corners.as_chunks::<4>().0 {
             let min_x = chunk.iter().map(|p| p.0).min().unwrap_or(0);
             let max_x = chunk.iter().map(|p| p.0).max().unwrap_or(0);
             let min_y = chunk.iter().map(|p| p.1).min().unwrap_or(0);
@@ -415,10 +588,7 @@ pub fn route_cdt_sleeve_nodes(
     };
 
     let mut raw = vec![start];
-    // Start/goal indices are 0/1 only when the cache was built for this pair.
-    if cache.is_none() {
-        raw.extend(sleeve_waypoints(cache_ref, 0, 1));
-    }
+    raw.extend(sleeve_waypoints(cache_ref, start, goal));
     if raw.last() != Some(&goal) {
         raw.push(goal);
     }
@@ -426,5 +596,40 @@ pub fn route_cdt_sleeve_nodes(
     if path_clear(&ortho, nodes) {
         return ortho;
     }
-    route_ortho_avoid(start, goal, nodes)
+    let fallback = route_ortho_avoid(start, goal, nodes);
+    if path_clear(&fallback, nodes) {
+        return fallback;
+    }
+    bbox_detour(start, goal, nodes)
+}
+
+fn bbox_detour(start: (i32, i32), goal: (i32, i32), nodes: &[PlacedNode]) -> Vec<(i32, i32)> {
+    let mut min_x = start.0.min(goal.0);
+    let mut max_x = start.0.max(goal.0);
+    let mut min_y = start.1.min(goal.1);
+    let mut max_y = start.1.max(goal.1);
+    for n in nodes {
+        min_x = min_x.min(n.x.saturating_sub(2));
+        min_y = min_y.min(n.y.saturating_sub(2));
+        max_x = max_x.max(n.x.saturating_add(n.w as i32).saturating_add(2));
+        max_y = max_y.max(n.y.saturating_add(n.h as i32).saturating_add(2));
+    }
+    let candidates = [
+        vec![start, (start.0, min_y), (goal.0, min_y), goal],
+        vec![start, (start.0, max_y), (goal.0, max_y), goal],
+        vec![start, (min_x, start.1), (min_x, goal.1), goal],
+        vec![start, (max_x, start.1), (max_x, goal.1), goal],
+    ];
+    for path in candidates {
+        if path_clear(&path, nodes) {
+            return path;
+        }
+    }
+    vec![
+        start,
+        (start.0, min_y),
+        (max_x, min_y),
+        (max_x, goal.1),
+        goal,
+    ]
 }

@@ -179,15 +179,128 @@ fn nest_children(
     }
 }
 
-fn separate_overlaps(coords: &mut BTreeMap<u32, (i32, i32)>, sizes: &BTreeMap<u32, (u32, u32)>) {
+fn parent_map(graph: &PortGraph) -> BTreeMap<u32, u32> {
+    graph.nodes.iter().map(|n| (n.id, n.parent_id)).collect()
+}
+
+fn is_ancestor(parents: &BTreeMap<u32, u32>, mut node: u32, ancestor: u32) -> bool {
+    let mut guard = 0usize;
+    while let Some(&p) = parents.get(&node) {
+        if p == u32::MAX || guard > parents.len() {
+            return false;
+        }
+        if p == ancestor {
+            return true;
+        }
+        node = p;
+        guard += 1;
+    }
+    false
+}
+
+fn collect_descendants(parents: &BTreeMap<u32, u32>, root: u32) -> Vec<u32> {
+    let mut out = Vec::new();
+    for &id in parents.keys() {
+        if id != root && is_ancestor(parents, id, root) {
+            out.push(id);
+        }
+    }
+    out
+}
+
+fn shift_tree(
+    coords: &mut BTreeMap<u32, (i32, i32)>,
+    parents: &BTreeMap<u32, u32>,
+    root: u32,
+    dx: i32,
+    dy: i32,
+) {
+    if let Some(&(x, y)) = coords.get(&root) {
+        coords.insert(root, (x.saturating_add(dx), y.saturating_add(dy)));
+    }
+    for id in collect_descendants(parents, root) {
+        if let Some(&(x, y)) = coords.get(&id) {
+            coords.insert(id, (x.saturating_add(dx), y.saturating_add(dy)));
+        }
+    }
+}
+
+fn contain_children(
+    graph: &PortGraph,
+    coords: &mut BTreeMap<u32, (i32, i32)>,
+    sizes: &mut BTreeMap<u32, (u32, u32)>,
+) {
+    let parents = parent_map(graph);
+    let mut children: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for n in &graph.nodes {
+        if n.parent_id != u32::MAX {
+            children.entry(n.parent_id).or_default().push(n.id);
+        }
+    }
+    let mut order: Vec<u32> = graph.nodes.iter().map(|n| n.id).collect();
+    order.sort_by_key(|id| {
+        let mut depth = 0u32;
+        let mut cur = parents[id];
+        while cur != u32::MAX {
+            depth += 1;
+            cur = parents[&cur];
+        }
+        core::cmp::Reverse(depth)
+    });
+    let pad = 2i32;
+    for id in order {
+        let Some(kids) = children.get(&id) else {
+            continue;
+        };
+        if kids.is_empty() {
+            continue;
+        }
+        let (px, py) = coords[&id];
+        let mut min_x = i32::MAX;
+        let mut min_y = i32::MAX;
+        let mut max_x = i32::MIN;
+        let mut max_y = i32::MIN;
+        for &kid in kids {
+            let (kx, ky) = coords[&kid];
+            let (kw, kh) = sizes[&kid];
+            min_x = min_x.min(kx);
+            min_y = min_y.min(ky);
+            max_x = max_x.max(kx.saturating_add(kw as i32));
+            max_y = max_y.max(ky.saturating_add(kh as i32));
+        }
+        if min_x < px + pad || min_y < py + pad {
+            let dx = (px + pad) - min_x.min(px + pad);
+            let dy = (py + pad) - min_y.min(py + pad);
+            for &kid in kids {
+                shift_tree(coords, &parents, kid, dx, dy);
+            }
+            max_x = max_x.saturating_add(dx);
+            max_y = max_y.saturating_add(dy);
+        }
+        let need_w = (max_x - px + pad).max(1) as u32;
+        let need_h = (max_y - py + pad).max(1) as u32;
+        let (ow, oh) = sizes[&id];
+        sizes.insert(id, (ow.max(need_w), oh.max(need_h)));
+    }
+}
+
+fn separate_overlaps(
+    graph: &PortGraph,
+    coords: &mut BTreeMap<u32, (i32, i32)>,
+    sizes: &BTreeMap<u32, (u32, u32)>,
+) {
+    let parents = parent_map(graph);
     let mut ids: Vec<u32> = coords.keys().copied().collect();
     ids.sort_unstable();
-    for _ in 0..ids.len().saturating_mul(2).max(1) {
+    for _ in 0..ids.len().saturating_mul(4).max(1) {
         let mut moved = false;
         for i in 0..ids.len() {
             for j in (i + 1)..ids.len() {
                 let a = ids[i];
                 let b = ids[j];
+                if is_ancestor(&parents, a, b) || is_ancestor(&parents, b, a) {
+                    continue;
+                }
                 let (ax, ay) = coords[&a];
                 let (bx, by) = coords[&b];
                 let (aw, ah) = sizes[&a];
@@ -198,7 +311,8 @@ fn separate_overlaps(coords: &mut BTreeMap<u32, (i32, i32)>, sizes: &BTreeMap<u3
                 let by1 = by.saturating_add(bh as i32);
                 if ax < bx1 && ax1 > bx && ay < by1 && ay1 > by {
                     let nx = ax1.saturating_add(2);
-                    coords.insert(b, (nx, by));
+                    let dx = nx.saturating_sub(bx);
+                    shift_tree(coords, &parents, b, dx, 0);
                     moved = true;
                 }
             }
@@ -418,7 +532,10 @@ pub fn compute_layout(graph: &PortGraph, opts: &RouteOptions) -> Result<LayoutRe
     }
 
     nest_children(graph, &node_map, &mut node_coords, &mut sizes);
-    separate_overlaps(&mut node_coords, &sizes);
+    separate_overlaps(graph, &mut node_coords, &sizes);
+    contain_children(graph, &mut node_coords, &mut sizes);
+    separate_overlaps(graph, &mut node_coords, &sizes);
+    contain_children(graph, &mut node_coords, &mut sizes);
 
     let mut bounds_w = gap_x;
     let mut bounds_h = gap_y;

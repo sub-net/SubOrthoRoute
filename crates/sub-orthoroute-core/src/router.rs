@@ -1,6 +1,7 @@
 //! Stage 3: deterministic multi-layer orthogonal channel/bus router + CDT sleeve fallback.
 
 use alloc::collections::BTreeMap;
+use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::cdt::{route_cdt_sleeve_nodes, CdtCache, Pt2};
@@ -17,37 +18,115 @@ use crate::{
 type IntervalMap = BTreeMap<(i32, u8), Vec<(i32, i32, u32)>>;
 
 fn escape_point(p: &PlacedPort) -> (i32, i32) {
+    escape_point_lane(p, 1)
+}
+
+fn escape_point_lane(p: &PlacedPort, lane: i32) -> (i32, i32) {
     let (dx, dy) = p.side.normal();
-    (p.x + dx, p.y + dy)
+    (
+        p.x.saturating_add(dx.saturating_mul(lane)),
+        p.y.saturating_add(dy.saturating_mul(lane)),
+    )
 }
 
 fn column_hits_node(nodes: &[PlacedNode], x: i32, y0: i32, y1: i32) -> bool {
-    let (lo, hi) = (y0.min(y1), y0.max(y1));
-    nodes.iter().any(|n| {
-        let nx0 = n.x;
-        let nx1 = n.x.saturating_add(n.w as i32);
-        let ny0 = n.y;
-        let ny1 = n.y.saturating_add(n.h as i32);
-        x > nx0 && x < nx1 && lo.max(ny0 + 1) <= hi.min(ny1 - 1)
-    })
+    nodes
+        .iter()
+        .any(|n| crate::wire_hits_node_interior(n, x, y0, x, y1))
 }
 
 fn row_hits_node(nodes: &[PlacedNode], y: i32, x0: i32, x1: i32) -> bool {
-    let (lo, hi) = (x0.min(x1), x0.max(x1));
-    nodes.iter().any(|n| {
-        let nx0 = n.x;
-        let nx1 = n.x.saturating_add(n.w as i32);
-        let ny0 = n.y;
-        let ny1 = n.y.saturating_add(n.h as i32);
-        y > ny0 && y < ny1 && lo.max(nx0 + 1) <= hi.min(nx1 - 1)
-    })
+    nodes
+        .iter()
+        .any(|n| crate::wire_hits_node_interior(n, x0, y, x1, y))
+}
+
+fn checked_add_i32(a: i32, b: i32) -> Result<i32, RouteError> {
+    a.checked_add(b).ok_or(RouteError::InvalidGraph)
+}
+
+fn translate_diagram(diagram: &mut RoutedDiagram, dx: i32, dy: i32) {
+    for n in &mut diagram.nodes {
+        n.x = n.x.saturating_add(dx);
+        n.y = n.y.saturating_add(dy);
+    }
+    for p in &mut diagram.ports {
+        p.x = p.x.saturating_add(dx);
+        p.y = p.y.saturating_add(dy);
+    }
+    for s in &mut diagram.segments {
+        s.x0 = s.x0.saturating_add(dx);
+        s.y0 = s.y0.saturating_add(dy);
+        s.x1 = s.x1.saturating_add(dx);
+        s.y1 = s.y1.saturating_add(dy);
+    }
+    for v in &mut diagram.vias {
+        v.x = v.x.saturating_add(dx);
+        v.y = v.y.saturating_add(dy);
+    }
+    for c in &mut diagram.cells {
+        c.x = c.x.saturating_add(dx);
+        c.y = c.y.saturating_add(dy);
+    }
+}
+
+fn diagram_extents(diagram: &RoutedDiagram) -> (i32, i32, i32, i32) {
+    let mut min_x = 0i32;
+    let mut min_y = 0i32;
+    let mut max_x = 0i32;
+    let mut max_y = 0i32;
+    let mut see = |x: i32, y: i32| {
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x);
+        max_y = max_y.max(y);
+    };
+    for n in &diagram.nodes {
+        see(n.x, n.y);
+        see(
+            n.x.saturating_add(n.w as i32),
+            n.y.saturating_add(n.h as i32),
+        );
+    }
+    for p in &diagram.ports {
+        see(p.x, p.y);
+    }
+    for s in &diagram.segments {
+        see(s.x0, s.y0);
+        see(s.x1, s.y1);
+    }
+    for v in &diagram.vias {
+        see(v.x, v.y);
+    }
+    (min_x, min_y, max_x, max_y)
+}
+
+fn normalize_diagram_origin(diagram: &mut RoutedDiagram) -> Result<(), RouteError> {
+    let (min_x, min_y, _, _) = diagram_extents(diagram);
+    let dx = if min_x < 0 {
+        min_x.checked_neg().ok_or(RouteError::InvalidGraph)?
+    } else {
+        0
+    };
+    let dy = if min_y < 0 {
+        min_y.checked_neg().ok_or(RouteError::InvalidGraph)?
+    } else {
+        0
+    };
+    if dx != 0 || dy != 0 {
+        translate_diagram(diagram, dx, dy);
+    }
+    let (_, _, max_x, max_y) = diagram_extents(diagram);
+    diagram.bounds_w = checked_add_i32(max_x, 2)?;
+    diagram.bounds_h = checked_add_i32(max_y, 2)?;
+    Ok(())
 }
 
 fn free_v(map: &IntervalMap, x: i32, layer: u8, y0: i32, y1: i32, net_id: u32) -> bool {
     let (lo, hi) = (y0.min(y1), y0.max(y1));
     map.get(&(x, layer)).is_none_or(|list| {
         list.iter()
-            .all(|&(a, b, oid)| oid == net_id || hi <= a || lo >= b)
+            .all(|&(a, b, oid)| oid == net_id || hi < a || lo > b)
     })
 }
 
@@ -55,7 +134,7 @@ fn free_h(map: &IntervalMap, y: i32, layer: u8, x0: i32, x1: i32, net_id: u32) -
     let (lo, hi) = (x0.min(x1), x0.max(x1));
     map.get(&(y, layer)).is_none_or(|list| {
         list.iter()
-            .all(|&(a, b, oid)| oid == net_id || hi <= a || lo >= b)
+            .all(|&(a, b, oid)| oid == net_id || hi < a || lo > b)
     })
 }
 
@@ -277,6 +356,104 @@ fn connect_escape_to_trunk(
     Ok(chosen_x)
 }
 
+fn h_crosses_foreign(used_v: &IntervalMap, y: i32, x0: i32, x1: i32, net_id: u32) -> bool {
+    let (lo, hi) = (x0.min(x1), x0.max(x1));
+    used_v.iter().any(|(&(x, layer), list)| {
+        layer == 0
+            && x >= lo
+            && x <= hi
+            && list
+                .iter()
+                .any(|&(a, b, oid)| oid != net_id && y >= a && y <= b)
+    })
+}
+
+fn v_crosses_foreign(used_h: &IntervalMap, x: i32, y0: i32, y1: i32, net_id: u32) -> bool {
+    let (lo, hi) = (y0.min(y1), y0.max(y1));
+    used_h.iter().any(|(&(y, layer), list)| {
+        layer == 0
+            && y >= lo
+            && y <= hi
+            && list
+                .iter()
+                .any(|&(a, b, oid)| oid != net_id && x >= a && x <= b)
+    })
+}
+
+fn segment_on_node_boundary(nodes: &[PlacedNode], x0: i32, y0: i32, x1: i32, y1: i32) -> bool {
+    nodes.iter().any(|n| {
+        let nx0 = n.x;
+        let ny0 = n.y;
+        let nx1 = n.x.saturating_add(n.w as i32);
+        let ny1 = n.y.saturating_add(n.h as i32);
+        if x0 == x1 && (x0 == nx0 || x0 == nx1) {
+            let (lo, hi) = (y0.min(y1), y0.max(y1));
+            lo < ny1 && hi > ny0
+        } else if y0 == y1 && (y0 == ny0 || y0 == ny1) {
+            let (lo, hi) = (x0.min(x1), x0.max(x1));
+            lo < nx1 && hi > nx0
+        } else {
+            false
+        }
+    })
+}
+
+fn path_legal(buf: &RouteBuf<'_>, nodes: &[PlacedNode], pts: &[(i32, i32)], net_id: u32) -> bool {
+    for w in pts.windows(2) {
+        let (x0, y0) = w[0];
+        let (x1, y1) = w[1];
+        if x0 == x1 && y0 == y1 {
+            continue;
+        }
+        if x0 != x1 && y0 != y1 {
+            return false;
+        }
+        if segment_on_node_boundary(nodes, x0, y0, x1, y1) {
+            return false;
+        }
+        if y0 == y1 {
+            if row_hits_node(nodes, y0, x0, x1)
+                || !free_h(buf.used_h, y0, 0, x0, x1, net_id)
+                || h_crosses_foreign(buf.used_v, y0, x0, x1, net_id)
+            {
+                return false;
+            }
+        } else if column_hits_node(nodes, x0, y0, y1)
+            || !free_v(buf.used_v, x0, 0, y0, y1, net_id)
+            || v_crosses_foreign(buf.used_h, x0, y0, y1, net_id)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn path_legal_occupy_only(buf: &RouteBuf<'_>, pts: &[(i32, i32)], net_id: u32) -> bool {
+    for w in pts.windows(2) {
+        let (x0, y0) = w[0];
+        let (x1, y1) = w[1];
+        if y0 == y1 {
+            if !free_h(buf.used_h, y0, 0, x0, x1, net_id)
+                || h_crosses_foreign(buf.used_v, y0, x0, x1, net_id)
+            {
+                return false;
+            }
+        } else if x0 == x1
+            && (!free_v(buf.used_v, x0, 0, y0, y1, net_id)
+                || v_crosses_foreign(buf.used_h, x0, y0, y1, net_id))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn emit_path(buf: &mut RouteBuf<'_>, pts: &[(i32, i32)], net_id: u32, flags: u8) {
+    for w in pts.windows(2) {
+        push_seg(buf, w[0].0, w[0].1, w[1].0, w[1].1, net_id, 0, flags);
+    }
+}
+
 fn route_single_layer_net(
     buf: &mut RouteBuf<'_>,
     nodes: &[PlacedNode],
@@ -284,36 +461,97 @@ fn route_single_layer_net(
     net_id: u32,
     flags: u8,
     track_i: usize,
-    bounds_w: i32,
 ) -> Result<(), RouteError> {
-    // Each net owns a unique column to the right of the layout. Ports jog to that
-    // column on their escape row, then the column joins the net. Later nets sit
-    // further right so their jogs do not share a column with earlier nets.
-    let col = bounds_w + 4 + (track_i as i32) * 2;
-    let mut ys = Vec::new();
-    for p in ports {
-        let esc = escape_point(p);
-        push_seg(buf, p.x, p.y, esc.0, esc.1, net_id, 0, flags);
-        if esc.0 != col {
-            if row_hits_node(nodes, esc.1, esc.0, col)
-                || !free_h(buf.used_h, esc.1, 0, esc.0, col, net_id)
-            {
-                return Err(RouteError::RoutingFailed);
+    let min_left = nodes.iter().map(|n| n.x).min().unwrap_or(0);
+    let max_right = nodes
+        .iter()
+        .map(|n| n.x.saturating_add(n.w as i32))
+        .max()
+        .unwrap_or(0);
+    let min_top = nodes.iter().map(|n| n.y).min().unwrap_or(0);
+    let max_bottom = nodes
+        .iter()
+        .map(|n| n.y.saturating_add(n.h as i32))
+        .max()
+        .unwrap_or(0);
+
+    for extra in 0..32 {
+        let right = max_right
+            .saturating_add(2)
+            .saturating_add((track_i as i32).saturating_mul(2))
+            .saturating_add(extra * 2);
+        let left = min_left
+            .saturating_sub(2)
+            .saturating_sub((track_i as i32).saturating_mul(2))
+            .saturating_sub(extra * 2);
+        for side in [right, left] {
+            let mut planned: Vec<Vec<(i32, i32)>> = Vec::new();
+            let mut ys = Vec::new();
+            let mut ok = true;
+            for p in ports {
+                let start = (p.x, p.y);
+                let esc = escape_point(p);
+                let stub = [start, esc];
+                if start != esc
+                    && (row_hits_node(nodes, p.y, p.x, esc.0)
+                        || column_hits_node(nodes, p.x, p.y, esc.1)
+                        || !path_legal_occupy_only(buf, &stub, net_id))
+                {
+                    ok = false;
+                    break;
+                }
+                let mut cand = None;
+                let direct = vec![esc, (side, esc.1)];
+                if path_legal(buf, nodes, &direct, net_id) {
+                    cand = Some(direct);
+                } else {
+                    let y_lo = min_top.saturating_sub(8 + extra * 2);
+                    let y_hi = max_bottom.saturating_add(8 + extra * 2);
+                    for gy in y_lo..=y_hi {
+                        let detour = vec![esc, (esc.0, gy), (side, gy)];
+                        if path_legal(buf, nodes, &detour, net_id) {
+                            cand = Some(detour);
+                            break;
+                        }
+                    }
+                }
+                let Some(path) = cand else {
+                    ok = false;
+                    break;
+                };
+                if let Some(&(_, y)) = path.last() {
+                    ys.push(y);
+                }
+                let mut full = vec![start];
+                full.extend(path);
+                planned.push(full);
             }
-            push_seg(buf, esc.0, esc.1, col, esc.1, net_id, 0, flags);
+            if !ok || ys.is_empty() {
+                continue;
+            }
+            let y0 = *ys.iter().min().unwrap();
+            let y1 = *ys.iter().max().unwrap();
+            let spine = [(side, y0), (side, y1)];
+            if y0 != y1 && !path_legal(buf, nodes, &spine, net_id) {
+                continue;
+            }
+            for path in &planned {
+                emit_path(buf, path, net_id, flags);
+            }
+            if y0 != y1 {
+                emit_path(buf, &spine, net_id, flags);
+            }
+            *buf.max_x = (*buf.max_x).max(side).max(max_right);
+            *buf.max_y = (*buf.max_y).max(y1).max(max_bottom);
+            if side < 0 {
+                *buf.max_x = (*buf.max_x).max(0);
+            }
+            return Ok(());
         }
-        ys.push(esc.1);
     }
-    if let (Some(&min_y), Some(&max_y)) = (ys.iter().min(), ys.iter().max()) {
-        if min_y < max_y {
-            push_seg(buf, col, min_y, col, max_y, net_id, 0, flags);
-        }
-    }
-    Ok(())
+    Err(RouteError::RoutingFailed)
 }
 
-/// Run Stages 1–5 end-to-end: layout, port-group ordering, ARCOL compaction,
-/// multi-layer routing, tile pyramid generation, and round-trip connectivity certification.
 pub fn layout_and_route(
     graph: &PortGraph,
     opts: &RouteOptions,
@@ -421,7 +659,6 @@ pub fn layout_and_route(
                     net.id,
                     u8::from(net.kind == 1),
                     track_i,
-                    base_w,
                 )?;
             } else if opts.mode == RouteMode::CdtSleeve {
                 let sleeve_flags = u8::from(net.kind == 1) | 2;
@@ -469,9 +706,15 @@ pub fn layout_and_route(
                 let trunk_y = if opts.mode == RouteMode::ChannelGrid {
                     // ChannelGrid trunks sit in the gap above the layout, not on BusRail rails.
                     let min_top = nodes.iter().map(|n| n.y).min().unwrap_or(0);
-                    min_top.saturating_sub(3 + (track_i as i32) * 2)
+                    min_top
+                        .checked_sub(3)
+                        .and_then(|v| v.checked_sub((track_i as i32).checked_mul(2)?))
+                        .ok_or(RouteError::InvalidGraph)?
                 } else {
-                    base_h + 2 + (track_i as i32) * 2
+                    base_h
+                        .checked_add(2)
+                        .and_then(|v| v.checked_add((track_i as i32).checked_mul(2)?))
+                        .ok_or(RouteError::InvalidGraph)?
                 };
                 *buf.max_y = (*buf.max_y).max(trunk_y);
 
@@ -513,6 +756,7 @@ pub fn layout_and_route(
             layer: base_layer,
             seg_start,
             seg_count,
+            port_ids: net.port_ids.clone(),
         });
     }
 
@@ -530,8 +774,8 @@ pub fn layout_and_route(
         layer_count: opts.layer_count,
         tile_size_m: opts.tile_size_m,
         target_aspect_ratio: opts.target_aspect_ratio,
-        bounds_w: max_x + 2,
-        bounds_h: max_y + 2,
+        bounds_w: checked_add_i32(max_x, 2)?,
+        bounds_h: checked_add_i32(max_y, 2)?,
         crossing_count,
         nodes,
         ports,
@@ -541,6 +785,8 @@ pub fn layout_and_route(
         cells,
         pyramid: Default::default(),
     };
+
+    normalize_diagram_origin(&mut diagram)?;
 
     if opts.max_zoom > 0 {
         diagram.pyramid = try_build_tile_pyramid(&diagram, opts.max_zoom)?;

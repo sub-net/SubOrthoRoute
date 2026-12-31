@@ -90,7 +90,8 @@ fn flag_flip_without_geometry_fails_recomputed_verify() {
     let node_bytes = d.nodes.len() * 32;
     let port_bytes = d.ports.len() * 32;
     let net_bytes = d.nets.len() * 16;
-    let seg0 = 64 + node_bytes + port_bytes + net_bytes;
+    let membership_bytes: usize = d.nets.iter().map(|n| 4 + n.port_ids.len() * 4).sum();
+    let seg0 = 64 + node_bytes + port_bytes + net_bytes + membership_bytes;
     let x0 = i32::from_le_bytes(bad[seg0..seg0 + 4].try_into().unwrap());
     let y0 = i32::from_le_bytes(bad[seg0 + 4..seg0 + 8].try_into().unwrap());
     let x1 = i32::from_le_bytes(bad[seg0 + 8..seg0 + 12].try_into().unwrap());
@@ -118,9 +119,10 @@ fn tile_item_overlap_is_rejected() {
     let node_bytes = decoded.nodes.len() * 32;
     let port_bytes = decoded.ports.len() * 32;
     let net_bytes = decoded.nets.len() * 16;
+    let membership_bytes: usize = decoded.nets.iter().map(|n| 4 + n.port_ids.len() * 4).sum();
     let seg_bytes = decoded.segments.len() * 24;
     let via_bytes = decoded.vias.len() * 16;
-    let tile0 = 64 + node_bytes + port_bytes + net_bytes + seg_bytes + via_bytes;
+    let tile0 = 64 + node_bytes + port_bytes + net_bytes + membership_bytes + seg_bytes + via_bytes;
     // Force tile 1 to reuse tile 0's item range.
     let tile1 = tile0 + 24;
     bytes[tile1 + 12..tile1 + 16].copy_from_slice(&0u32.to_le_bytes());
@@ -141,7 +143,8 @@ fn leftover_payload_diagonal_and_bad_net_layer_rejected() {
     let node_bytes = d.nodes.len() * 32;
     let port_bytes = d.ports.len() * 32;
     let net_bytes = d.nets.len() * 16;
-    let seg0 = 64 + node_bytes + port_bytes + net_bytes;
+    let membership_bytes: usize = d.nets.iter().map(|n| 4 + n.port_ids.len() * 4).sum();
+    let seg0 = 64 + node_bytes + port_bytes + net_bytes + membership_bytes;
     // Make first segment diagonal.
     diag[seg0 + 8..seg0 + 12].copy_from_slice(&(d.segments[0].x0 + 3).to_le_bytes());
     diag[seg0 + 12..seg0 + 16].copy_from_slice(&(d.segments[0].y0 + 3).to_le_bytes());
@@ -288,5 +291,364 @@ fn oversized_node_dimension_is_rejected() {
     assert_eq!(
         layout_and_route(&g, &RouteOptions::default()).unwrap_err(),
         RouteError::InvalidGraph
+    );
+}
+
+#[test]
+fn unequal_aabb_slices_are_rejected() {
+    let xs = [0i32, 4];
+    let ys = [0i32];
+    let xe = [2i32, 6];
+    let ye = [2i32, 6];
+    let panicked = std::panic::catch_unwind(|| {
+        sub_orthoroute_core::simd::count_aabb_overlaps(&xs, &ys, &xe, &ye)
+    });
+    assert!(panicked.is_err());
+}
+
+#[test]
+fn removed_escape_stub_fails_serialized_verify() {
+    let g = synth_graph(2);
+    let d = layout_and_route(&g, &RouteOptions::default()).unwrap();
+    let bytes = encode_sor1(&d).unwrap();
+    let decoded = decode_sor1(&bytes).unwrap();
+    assert!(verify_routed_diagram(&decoded).certified);
+    assert!(!decoded.nets[0].port_ids.is_empty());
+
+    // Drop one escape stub. Serialized membership still names both ports.
+    let mut rebuilt = encode_sor1(&{
+        let mut cut = decoded.clone();
+        cut.segments.remove(0);
+        cut.nets[0].seg_count = cut.nets[0].seg_count.saturating_sub(1);
+        for n in cut.nets.iter_mut().skip(1) {
+            n.seg_start = n.seg_start.saturating_sub(1);
+        }
+        cut
+    })
+    .unwrap();
+    recrc(&mut rebuilt);
+    let broken = decode_sor1(&rebuilt).unwrap();
+    let cert = verify_routed_diagram(&broken);
+    assert!(!cert.certified, "{cert:?}");
+    assert!(
+        cert.missing_links > 0 || cert.dangling_stubs > 0,
+        "{cert:?}"
+    );
+}
+
+#[test]
+fn width_one_node_crossing_fails_certificate() {
+    let g = PortGraph {
+        nodes: vec![
+            NodeSpec {
+                id: 0,
+                parent_id: u32::MAX,
+                width: 1,
+                height: 6,
+                kind: 0,
+                depth_priority: 1,
+            },
+            NodeSpec {
+                id: 1,
+                parent_id: u32::MAX,
+                width: 8,
+                height: 6,
+                kind: 0,
+                depth_priority: 1,
+            },
+        ],
+        ports: vec![
+            PortSpec {
+                id: 1,
+                node_id: 0,
+                side: Side::West,
+                offset: 1,
+                group_id: 1,
+                fixed_order: true,
+            },
+            PortSpec {
+                id: 2,
+                node_id: 1,
+                side: Side::East,
+                offset: 1,
+                group_id: 1,
+                fixed_order: true,
+            },
+        ],
+        nets: vec![NetSpec {
+            id: 0,
+            port_ids: vec![1, 2],
+            kind: 0,
+            preferred_layer: 0,
+        }],
+    };
+    let mut d = layout_and_route(&g, &RouteOptions::default()).unwrap();
+    let n = d.nodes.iter().find(|n| n.id == 0).copied().unwrap();
+    d.segments.push(sub_orthoroute_core::WireSegment {
+        x0: n.x - 2,
+        y0: n.y + 2,
+        x1: n.x + n.w as i32 + 2,
+        y1: n.y + 2,
+        net_id: 99,
+        layer: 0,
+        flags: 0,
+    });
+    let cert = verify_connectivity(&g, &d);
+    assert!(cert.wire_node_hits > 0, "{cert:?}");
+    assert!(!cert.certified);
+}
+
+#[test]
+fn parallel_east_port_nets_do_not_short() {
+    let g = PortGraph {
+        nodes: vec![
+            NodeSpec {
+                id: 0,
+                parent_id: u32::MAX,
+                width: 8,
+                height: 6,
+                kind: 0,
+                depth_priority: 1,
+            },
+            NodeSpec {
+                id: 1,
+                parent_id: u32::MAX,
+                width: 8,
+                height: 6,
+                kind: 0,
+                depth_priority: 1,
+            },
+        ],
+        ports: vec![
+            PortSpec {
+                id: 1,
+                node_id: 0,
+                side: Side::East,
+                offset: 1,
+                group_id: 1,
+                fixed_order: true,
+            },
+            PortSpec {
+                id: 2,
+                node_id: 0,
+                side: Side::East,
+                offset: 4,
+                group_id: 1,
+                fixed_order: true,
+            },
+            PortSpec {
+                id: 3,
+                node_id: 1,
+                side: Side::East,
+                offset: 1,
+                group_id: 1,
+                fixed_order: true,
+            },
+            PortSpec {
+                id: 4,
+                node_id: 1,
+                side: Side::East,
+                offset: 4,
+                group_id: 1,
+                fixed_order: true,
+            },
+        ],
+        nets: vec![
+            NetSpec {
+                id: 0,
+                port_ids: vec![1, 3],
+                kind: 0,
+                preferred_layer: 0,
+            },
+            NetSpec {
+                id: 1,
+                port_ids: vec![2, 4],
+                kind: 0,
+                preferred_layer: 0,
+            },
+        ],
+    };
+    let d = layout_and_route(
+        &g,
+        &RouteOptions {
+            layer_count: 1,
+            mode: RouteMode::BusRail,
+            ..RouteOptions::default()
+        },
+    )
+    .unwrap();
+    let cert = verify_connectivity(&g, &d);
+    assert_eq!(cert.unintended_shorts, 0, "{cert:?}");
+    assert!(cert.certified, "{cert:?}");
+}
+
+#[test]
+fn huge_width_does_not_panic() {
+    let g = PortGraph {
+        nodes: vec![NodeSpec {
+            id: 0,
+            parent_id: u32::MAX,
+            width: (i32::MAX - 12) as u32,
+            height: 4,
+            kind: 0,
+            depth_priority: 0,
+        }],
+        ports: Vec::new(),
+        nets: Vec::new(),
+    };
+    let result = std::panic::catch_unwind(|| layout_and_route(&g, &RouteOptions::default()));
+    assert!(result.is_ok(), "layout panicked on wide node");
+}
+
+#[test]
+fn nested_children_stay_inside_parent() {
+    let g = PortGraph {
+        nodes: vec![
+            NodeSpec {
+                id: 0,
+                parent_id: u32::MAX,
+                width: 20,
+                height: 16,
+                kind: 0,
+                depth_priority: 1,
+            },
+            NodeSpec {
+                id: 1,
+                parent_id: 0,
+                width: 6,
+                height: 4,
+                kind: 0,
+                depth_priority: 1,
+            },
+            NodeSpec {
+                id: 2,
+                parent_id: 0,
+                width: 6,
+                height: 4,
+                kind: 0,
+                depth_priority: 1,
+            },
+            NodeSpec {
+                id: 3,
+                parent_id: u32::MAX,
+                width: 8,
+                height: 6,
+                kind: 0,
+                depth_priority: 1,
+            },
+        ],
+        ports: Vec::new(),
+        nets: Vec::new(),
+    };
+    let d = layout_and_route(&g, &RouteOptions::default()).unwrap();
+    let parent = d.nodes.iter().find(|n| n.id == 0).unwrap();
+    for child in d.nodes.iter().filter(|n| n.parent_id == 0) {
+        assert!(child.x >= parent.x, "{child:?} vs {parent:?}");
+        assert!(child.y >= parent.y, "{child:?} vs {parent:?}");
+        assert!(
+            child.x + child.w as i32 <= parent.x + parent.w as i32,
+            "{child:?} vs {parent:?}"
+        );
+        assert!(
+            child.y + child.h as i32 <= parent.y + parent.h as i32,
+            "{child:?} vs {parent:?}"
+        );
+    }
+}
+
+#[test]
+fn cached_cdt_route_uses_sleeve_around_obstacle() {
+    let nodes = [sub_orthoroute_core::PlacedNode {
+        id: 0,
+        parent_id: u32::MAX,
+        x: 10,
+        y: 10,
+        w: 8,
+        h: 8,
+        kind: 0,
+        rank_score: 0,
+    }];
+    let mut pts = vec![
+        sub_orthoroute_core::cdt::Pt2 { x: 4.0, y: 14.0 },
+        sub_orthoroute_core::cdt::Pt2 { x: 24.0, y: 14.0 },
+    ];
+    for n in &nodes {
+        pts.push(sub_orthoroute_core::cdt::Pt2 {
+            x: (n.x - 1) as f64,
+            y: (n.y - 1) as f64,
+        });
+        pts.push(sub_orthoroute_core::cdt::Pt2 {
+            x: (n.x + n.w as i32 + 1) as f64,
+            y: (n.y - 1) as f64,
+        });
+        pts.push(sub_orthoroute_core::cdt::Pt2 {
+            x: (n.x - 1) as f64,
+            y: (n.y + n.h as i32 + 1) as f64,
+        });
+        pts.push(sub_orthoroute_core::cdt::Pt2 {
+            x: (n.x + n.w as i32 + 1) as f64,
+            y: (n.y + n.h as i32 + 1) as f64,
+        });
+    }
+    let cache = sub_orthoroute_core::cdt::CdtCache::build(&pts);
+    let path =
+        sub_orthoroute_core::cdt::route_cdt_sleeve_nodes((4, 14), (24, 14), &nodes, Some(&cache));
+    assert!(path.len() >= 2, "{path:?}");
+    assert_eq!(path[0], (4, 14));
+    assert_eq!(*path.last().unwrap(), (24, 14));
+    for w in path.windows(2) {
+        let a = w[0];
+        let b = w[1];
+        assert!(a.0 == b.0 || a.1 == b.1, "non-ortho {a:?}->{b:?}");
+        if a.1 == b.1 {
+            let (lo, hi) = (a.0.min(b.0), a.0.max(b.0));
+            assert!(
+                !(a.1 > 10 && a.1 < 18 && lo < 18 && hi > 10),
+                "cached path crossed width interior: {path:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn channel_grid_stays_inside_non_negative_view() {
+    let g = synth_graph(8);
+    let d = layout_and_route(
+        &g,
+        &RouteOptions {
+            mode: RouteMode::ChannelGrid,
+            ..RouteOptions::default()
+        },
+    )
+    .unwrap();
+    for s in &d.segments {
+        assert!(s.y0 >= 0 && s.y1 >= 0, "{s:?}");
+        assert!(s.x0 >= 0 && s.x1 >= 0, "{s:?}");
+        assert!(
+            s.y0 < d.bounds_h && s.y1 < d.bounds_h,
+            "{s:?} bounds {}",
+            d.bounds_h
+        );
+    }
+}
+
+#[test]
+fn decode_rejects_orphan_segments() {
+    let g = synth_graph(3);
+    let d = layout_and_route(&g, &RouteOptions::default()).unwrap();
+    let mut orphan = d.clone();
+    orphan.segments.push(sub_orthoroute_core::WireSegment {
+        x0: 0,
+        y0: 0,
+        x1: 4,
+        y1: 0,
+        net_id: orphan.nets[0].net_id,
+        layer: 0,
+        flags: 0,
+    });
+    let bytes = encode_sor1(&orphan).unwrap();
+    assert_eq!(
+        decode_sor1(&bytes).unwrap_err(),
+        RouteError::InvalidGeometry
     );
 }

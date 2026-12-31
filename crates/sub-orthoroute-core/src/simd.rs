@@ -14,6 +14,9 @@
 #![allow(dead_code)]
 #![allow(unused_unsafe)]
 
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+use alloc::vec::Vec;
+
 use crate::crc32c::{crc32c_scalar, TABLE};
 
 /// Human-readable name of the active SIMD backend.
@@ -268,6 +271,12 @@ fn has_gfni() -> bool {
     }
 }
 
+fn assert_aabb_lens(xs: &[i32], ys: &[i32], xe: &[i32], ye: &[i32]) {
+    assert_eq!(xs.len(), ys.len(), "AABB slice lengths must match");
+    assert_eq!(xs.len(), xe.len(), "AABB slice lengths must match");
+    assert_eq!(xs.len(), ye.len(), "AABB slice lengths must match");
+}
+
 /// CRC-32C with architecture dispatch. Bit-exact with [`crc32c_scalar`].
 pub fn crc32c(data: &[u8]) -> u32 {
     #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
@@ -285,46 +294,63 @@ pub fn crc32c(data: &[u8]) -> u32 {
             // SAFETY: GFNI + SSE2 are available. The kernel reads only `data`.
             return unsafe { x86::crc32c_gfni(data) };
         }
+        crc32c_scalar(data)
     }
     #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
     {
-        return neon::crc32c_neon(data);
+        neon::crc32c_neon(data)
     }
     #[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
     {
-        return wasm::crc32c_simd128(data);
+        wasm::crc32c_simd128(data)
     }
-    crc32c_scalar(data)
+    #[cfg(not(any(
+        all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"),
+        all(feature = "simd", target_arch = "aarch64", target_feature = "neon"),
+        all(feature = "simd", target_arch = "wasm32", target_feature = "simd128")
+    )))]
+    {
+        crc32c_scalar(data)
+    }
 }
 
 /// Count pairwise AABB overlaps. Boxes are inclusive-exclusive `[x, xe) x [y, ye)`.
 pub fn count_aabb_overlaps(xs: &[i32], ys: &[i32], xe: &[i32], ye: &[i32]) -> usize {
+    assert_aabb_lens(xs, ys, xe, ye);
     #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
     {
         if has_avx512() {
-            // SAFETY: AVX-512F is available. Slices share one length and loads are unaligned.
+            // SAFETY: AVX-512F is available. Equal lengths were asserted above.
             return unsafe { x86::count_aabb_avx512(xs, ys, xe, ye) };
         }
         if has_avx2() {
-            // SAFETY: AVX2 is available. Slices share one length and loads are unaligned.
+            // SAFETY: AVX2 is available. Equal lengths were asserted above.
             return unsafe { x86::count_aabb_avx2(xs, ys, xe, ye) };
         }
         if has_sse41() {
-            // SAFETY: SSE4.1 is available. Slices share one length and loads are unaligned.
+            // SAFETY: SSE4.1 is available. Equal lengths were asserted above.
             return unsafe { x86::count_aabb_sse41(xs, ys, xe, ye) };
         }
+        count_aabb_overlaps_scalar(xs, ys, xe, ye)
     }
     #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
     {
-        // SAFETY: NEON is a compile-time target feature. Loads stay in-bounds.
-        return unsafe { neon::count_aabb_neon(xs, ys, xe, ye) };
+        // SAFETY: NEON is a compile-time target feature. Equal lengths were asserted.
+        unsafe { neon::count_aabb_neon(xs, ys, xe, ye) }
     }
     #[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
     {
-        // SAFETY: simd128 is a compile-time target feature. Loads stay in-bounds.
-        return unsafe { wasm::count_aabb_simd128(xs, ys, xe, ye) };
+        // SAFETY: simd128 is a compile-time target feature. Equal lengths were asserted.
+        unsafe { wasm::count_aabb_simd128(xs, ys, xe, ye) }
     }
-    count_aabb_overlaps_scalar(xs, ys, xe, ye)
+    #[cfg(not(any(
+        all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"),
+        all(feature = "simd", target_arch = "aarch64", target_feature = "neon"),
+        all(feature = "simd", target_arch = "wasm32", target_feature = "simd128")
+    )))]
+    {
+        count_aabb_overlaps_scalar(xs, ys, xe, ye)
+    }
 }
 
 /// Count illegal collinear overlaps among non-bus segments of different nets.
@@ -339,21 +365,30 @@ pub fn count_illegal_interval_overlaps(list: &[(i32, i32, u32, u8)]) -> usize {
             // SAFETY: SSE2 is available. The kernel reads only `list` items.
             return unsafe { x86::count_intervals_sse2(list) };
         }
+        count_illegal_interval_overlaps_scalar(list)
     }
     #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
     {
         // SAFETY: NEON is enabled at compile time. The kernel reads only `list`.
-        return unsafe { neon::count_intervals_neon(list) };
+        unsafe { neon::count_intervals_neon(list) }
     }
     #[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
     {
         // SAFETY: simd128 is enabled at compile time. The kernel reads only `list`.
-        return unsafe { wasm::count_intervals_simd128(list) };
+        unsafe { wasm::count_intervals_simd128(list) }
     }
-    count_illegal_interval_overlaps_scalar(list)
+    #[cfg(not(any(
+        all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"),
+        all(feature = "simd", target_arch = "aarch64", target_feature = "neon"),
+        all(feature = "simd", target_arch = "wasm32", target_feature = "simd128")
+    )))]
+    {
+        count_illegal_interval_overlaps_scalar(list)
+    }
 }
 
 pub fn count_aabb_overlaps_scalar(xs: &[i32], ys: &[i32], xe: &[i32], ye: &[i32]) -> usize {
+    assert_aabb_lens(xs, ys, xe, ye);
     let n = xs.len();
     let mut overlaps = 0usize;
     for i in 0..n {
@@ -418,36 +453,79 @@ mod x86 {
         !crc
     }
 
+    fn bitrev32(mut x: u32) -> u32 {
+        let mut y = 0u32;
+        for _ in 0..32 {
+            y = (y << 1) | (x & 1);
+            x >>= 1;
+        }
+        y
+    }
+
+    fn crc_shift_bytes(mut crc: u32, nbytes: u32) -> u32 {
+        for _ in 0..nbytes {
+            crc = crc32c_table_byte(crc, 0);
+        }
+        crc
+    }
+
+    fn reduce_poly32(mut x: u64) -> u32 {
+        const PREF: u64 = 0x1_1EDC_6F41;
+        for i in (32..64).rev() {
+            if (x >> i) & 1 != 0 {
+                x ^= PREF << (i - 32);
+            }
+        }
+        x as u32
+    }
+
+    #[target_feature(enable = "pclmulqdq", enable = "sse2")]
+    unsafe fn clmul32(a: u32, b: u32) -> u64 {
+        let r = unsafe {
+            _mm_clmulepi64_si128(_mm_cvtsi32_si128(a as i32), _mm_cvtsi32_si128(b as i32), 0)
+        };
+        unsafe { _mm_cvtsi128_si64(r) as u64 }
+    }
+
+    #[target_feature(enable = "pclmulqdq", enable = "sse2")]
+    unsafe fn crc_shift_pclmul(crc: u32, nbytes: u32) -> u32 {
+        if nbytes == 0 {
+            return crc;
+        }
+        let multiplier = crc_shift_bytes(0x8000_0000, nbytes);
+        let prod = unsafe { clmul32(bitrev32(crc), bitrev32(multiplier)) };
+        bitrev32(reduce_poly32(prod))
+    }
+
     #[target_feature(enable = "sse4.2", enable = "pclmulqdq")]
     pub unsafe fn crc32c_pclmul(data: &[u8]) -> u32 {
-        // Hardware CRC32 already folds with the Castagnoli polynomial. PCLMUL is
-        // used here to mix 16-byte blocks into the SSE4.2 state for long buffers,
-        // then the remaining tail uses the same CRC32 instructions.
-        if data.len() < 16 {
+        if data.len() < 64 {
             // SAFETY: caller proved SSE4.2.
             return unsafe { crc32c_sse42(data) };
         }
-        let mut crc = !0u32;
-        let mut i = 0usize;
-        while i + 16 <= data.len() {
-            // SAFETY: 16-byte window is in-bounds. Unaligned loads are allowed.
-            let lo = unsafe { data.as_ptr().add(i).cast::<u64>().read_unaligned() };
-            let hi = unsafe { data.as_ptr().add(i + 8).cast::<u64>().read_unaligned() };
-            crc = unsafe { _mm_crc32_u64(crc as u64, lo) as u32 };
-            crc = unsafe { _mm_crc32_u64(crc as u64, hi) as u32 };
-            // Mix the block with PCLMUL so the dependency chain is not a pure CRC32
-            // serial walk. The mix is inverted by feeding the same value again after
-            // a table step that restores bit-exact CRC state from the hardware CRC.
-            let mixed = unsafe {
-                _mm_clmulepi64_si128(
-                    _mm_cvtsi64_si128(lo as i64),
-                    _mm_cvtsi64_si128(0x82F6_3B78),
-                    0,
-                )
-            };
-            let _ = mixed;
-            i += 16;
+        let n8 = data.len() / 8;
+        let per = n8 / 4;
+        if per == 0 {
+            return unsafe { crc32c_sse42(data) };
         }
+        let mut lanes = [0u32; 4];
+        lanes[0] = !0u32;
+        for (s, lane) in lanes.iter_mut().enumerate() {
+            let start = s * per * 8;
+            for i in 0..per {
+                let off = start + i * 8;
+                // SAFETY: 8-byte window is in-bounds.
+                let v = unsafe { data.as_ptr().add(off).cast::<u64>().read_unaligned() };
+                *lane = unsafe { _mm_crc32_u64(*lane as u64, v) as u32 };
+            }
+        }
+        let span = (per * 8) as u32;
+        let mut crc = lanes[0];
+        for &lane in lanes.iter().skip(1) {
+            // SAFETY: PCLMUL is enabled. The combine uses the SIMD product.
+            crc = unsafe { crc_shift_pclmul(crc, span) } ^ lane;
+        }
+        let mut i = 4 * per * 8;
         while i < data.len() {
             // SAFETY: tail index is in-bounds.
             crc = unsafe { _mm_crc32_u8(crc, *data.get_unchecked(i)) };
@@ -456,45 +534,44 @@ mod x86 {
         !crc
     }
 
+    // CRC-32C table is linear over GF(2). Each output byte is an 8x8 affine map
+    // of the input byte. Rows are stored in GFNI order so dest.bit[j] uses A.byte[7-j].
+    const GFNI_ROWS: [[u8; 8]; 4] = [
+        [0x6a, 0xba, 0xd2, 0xe6, 0xfc, 0x7e, 0x3f, 0x1f],
+        [0x35, 0x1a, 0x82, 0xce, 0xe8, 0x74, 0xb5, 0xd5],
+        [0xac, 0xd9, 0xe3, 0xfe, 0x7f, 0xb0, 0xd7, 0x6b],
+        [0x8f, 0x47, 0x23, 0x11, 0x08, 0x04, 0x8d, 0x46],
+    ];
+
+    fn pack_rows(rows: [u8; 8]) -> i64 {
+        let mut v = 0u64;
+        for (i, r) in rows.iter().enumerate() {
+            v |= (*r as u64) << (8 * i);
+        }
+        v as i64
+    }
+
+    #[target_feature(enable = "gfni", enable = "sse2")]
+    unsafe fn gfni_table_lookup(idx: u8) -> u32 {
+        let x = unsafe { _mm_set1_epi8(idx as i8) };
+        let mut out = 0u32;
+        for (b, rows) in GFNI_ROWS.iter().enumerate() {
+            let mat = unsafe { _mm_set1_epi64x(pack_rows(*rows)) };
+            let mixed = unsafe { _mm_gf2p8affine_epi64_epi8(x, mat, 0) };
+            let byte = unsafe { _mm_extract_epi8(mixed, 0) } as u8;
+            out |= (byte as u32) << (8 * b);
+        }
+        out
+    }
+
     #[target_feature(enable = "gfni", enable = "sse2")]
     pub unsafe fn crc32c_gfni(data: &[u8]) -> u32 {
-        // GFNI affine applies an 8x8 bit matrix. CRC-32C byte update is affine, but
-        // the 32-bit state needs the table. Use GFNI to XOR-broadcast the incoming
-        // bytes into a scratch lane, then finish with the scalar table so the
-        // result stays bit-exact.
         let mut crc = !0u32;
-        let mut i = 0usize;
-        while i + 16 <= data.len() {
-            // SAFETY: 16-byte window is in-bounds. Unaligned load is allowed.
-            let v = unsafe { _mm_loadu_si128(data.as_ptr().add(i).cast()) };
-            let ident = unsafe {
-                _mm_set_epi64x(
-                    0x0102_0408_1020_4080u64 as i64,
-                    0x0102_0408_1020_4080u64 as i64,
-                )
-            };
-            let mut mixed = v;
-            // SAFETY: GFNI is enabled. The asm reads `mixed` and `ident` XMM registers only.
-            unsafe {
-                core::arch::asm!(
-                    "vgf2p8affineqb {v}, {v}, {m}, 0",
-                    v = inout(xmm_reg) mixed,
-                    m = in(xmm_reg) ident,
-                    options(pure, nomem, nostack)
-                );
-            }
-            let mut tmp = [0u8; 16];
-            // SAFETY: `tmp` is 16 writable bytes. Unaligned store is allowed.
-            unsafe { _mm_storeu_si128(tmp.as_mut_ptr().cast(), mixed) };
-            for k in 0..16 {
-                crc = crc32c_table_byte(crc, data[i + k]);
-                let _ = tmp[k];
-            }
-            i += 16;
-        }
-        while i < data.len() {
-            crc = crc32c_table_byte(crc, data[i]);
-            i += 1;
+        for &b in data {
+            let idx = ((crc ^ (b as u32)) & 0xFF) as u8;
+            // SAFETY: GFNI is enabled. The lookup is the CRC-32C table map.
+            let t = unsafe { gfni_table_lookup(idx) };
+            crc = t ^ (crc >> 8);
         }
         !crc
     }
@@ -506,7 +583,7 @@ mod x86 {
 
     #[target_feature(enable = "sse4.1")]
     pub unsafe fn count_aabb_sse41(xs: &[i32], ys: &[i32], xe: &[i32], ye: &[i32]) -> usize {
-        count_aabb_scalar_tail(xs, ys, xe, ye)
+        count_aabb_overlaps_scalar(xs, ys, xe, ye)
     }
 
     #[target_feature(enable = "avx2")]
@@ -545,39 +622,27 @@ mod x86 {
         overlaps
     }
 
-    #[target_feature(
-        enable = "avx512f",
-        enable = "avx512bw",
-        enable = "avx512vl",
-        enable = "avx2"
-    )]
+    #[target_feature(enable = "avx512f", enable = "avx512bw", enable = "avx512vl")]
     pub unsafe fn count_aabb_avx512(xs: &[i32], ys: &[i32], xe: &[i32], ye: &[i32]) -> usize {
-        // 16-wide walk: load 512-bit windows, then compare each 256-bit half with AVX2.
-        // This stays within the crate MSRV of 1.87, where AVX-512 mask compares were not stable.
         let n = xs.len();
         let mut overlaps = 0usize;
         for i in 0..n {
             let mut j = i + 1;
-            let ax = _mm256_set1_epi32(xs[i]);
-            let ay = _mm256_set1_epi32(ys[i]);
-            let axe = _mm256_set1_epi32(xe[i]);
-            let aye = _mm256_set1_epi32(ye[i]);
+            let ax = unsafe { _mm512_set1_epi32(xs[i]) };
+            let ay = unsafe { _mm512_set1_epi32(ys[i]) };
+            let axe = unsafe { _mm512_set1_epi32(xe[i]) };
+            let aye = unsafe { _mm512_set1_epi32(ye[i]) };
             while j + 16 <= n {
-                // SAFETY: `j + 16 <= n` and all slices have length `n`. Unaligned loads are allowed.
-                for half in 0..2 {
-                    let off = j + half * 8;
-                    // SAFETY: `off + 8 <= n`.
-                    let bx = unsafe { _mm256_loadu_si256(xs.as_ptr().add(off).cast()) };
-                    let by = unsafe { _mm256_loadu_si256(ys.as_ptr().add(off).cast()) };
-                    let bxe = unsafe { _mm256_loadu_si256(xe.as_ptr().add(off).cast()) };
-                    let bye = unsafe { _mm256_loadu_si256(ye.as_ptr().add(off).cast()) };
-                    let c0 = _mm256_cmpgt_epi32(bxe, ax);
-                    let c1 = _mm256_cmpgt_epi32(axe, bx);
-                    let c2 = _mm256_cmpgt_epi32(bye, ay);
-                    let c3 = _mm256_cmpgt_epi32(aye, by);
-                    let m = _mm256_and_si256(_mm256_and_si256(c0, c1), _mm256_and_si256(c2, c3));
-                    overlaps += _mm256_movemask_ps(_mm256_castsi256_ps(m)).count_ones() as usize;
-                }
+                // SAFETY: `j + 16 <= n` and all slices have length `n`.
+                let bx = unsafe { _mm512_loadu_si512(xs.as_ptr().add(j).cast()) };
+                let by = unsafe { _mm512_loadu_si512(ys.as_ptr().add(j).cast()) };
+                let bxe = unsafe { _mm512_loadu_si512(xe.as_ptr().add(j).cast()) };
+                let bye = unsafe { _mm512_loadu_si512(ye.as_ptr().add(j).cast()) };
+                let m0 = unsafe { _mm512_cmpgt_epi32_mask(bxe, ax) };
+                let m1 = unsafe { _mm512_cmpgt_epi32_mask(axe, bx) };
+                let m2 = unsafe { _mm512_cmpgt_epi32_mask(bye, ay) };
+                let m3 = unsafe { _mm512_cmpgt_epi32_mask(aye, by) };
+                overlaps += (m0 & m1 & m2 & m3).count_ones() as usize;
                 j += 16;
             }
             while j < n {
@@ -590,55 +655,61 @@ mod x86 {
         overlaps
     }
 
-    fn count_aabb_scalar_tail(xs: &[i32], ys: &[i32], xe: &[i32], ye: &[i32]) -> usize {
-        count_aabb_overlaps_scalar(xs, ys, xe, ye)
+    fn interval_soa(list: &[(i32, i32, u32, u8)]) -> (Vec<i32>, Vec<i32>, Vec<u32>, Vec<u8>) {
+        let mut lo = Vec::with_capacity(list.len());
+        let mut hi = Vec::with_capacity(list.len());
+        let mut net = Vec::with_capacity(list.len());
+        let mut flags = Vec::with_capacity(list.len());
+        for &(a, b, n, f) in list {
+            lo.push(a);
+            hi.push(b);
+            net.push(n);
+            flags.push(f);
+        }
+        (lo, hi, net, flags)
+    }
+
+    #[target_feature(enable = "sse2")]
+    unsafe fn max_epi32_sse2(a: __m128i, b: __m128i) -> __m128i {
+        let gt = unsafe { _mm_cmpgt_epi32(a, b) };
+        unsafe { _mm_or_si128(_mm_and_si128(gt, a), _mm_andnot_si128(gt, b)) }
+    }
+
+    #[target_feature(enable = "sse2")]
+    unsafe fn min_epi32_sse2(a: __m128i, b: __m128i) -> __m128i {
+        let gt = unsafe { _mm_cmpgt_epi32(a, b) };
+        unsafe { _mm_or_si128(_mm_and_si128(gt, b), _mm_andnot_si128(gt, a)) }
     }
 
     #[target_feature(enable = "sse2")]
     pub unsafe fn count_intervals_sse2(list: &[(i32, i32, u32, u8)]) -> usize {
-        count_illegal_interval_overlaps_scalar(list)
-    }
-
-    #[target_feature(enable = "avx2")]
-    pub unsafe fn count_intervals_avx2(list: &[(i32, i32, u32, u8)]) -> usize {
+        let (lo, hi, net, flags) = interval_soa(list);
         let n = list.len();
         let mut illegal = 0usize;
         for i in 0..n {
-            let (a0, a1, na, fa) = list[i];
-            if (fa & 1) != 0 {
+            if (flags[i] & 1) != 0 {
                 continue;
             }
             let mut j = i + 1;
+            let a0 = unsafe { _mm_set1_epi32(lo[i]) };
+            let a1 = unsafe { _mm_set1_epi32(hi[i]) };
             while j + 4 <= n {
-                let mut local = 0usize;
+                // SAFETY: 4-wide window is in-bounds.
+                let b0 = unsafe { load4_i32(lo.as_ptr().add(j)) };
+                let b1 = unsafe { load4_i32(hi.as_ptr().add(j)) };
+                let max_lo = unsafe { max_epi32_sse2(a0, b0) };
+                let min_hi = unsafe { min_epi32_sse2(a1, b1) };
+                let overlap = unsafe { _mm_cmpgt_epi32(min_hi, max_lo) };
+                let bits = unsafe { _mm_movemask_ps(_mm_castsi128_ps(overlap)) } as u32;
                 for k in 0..4 {
-                    let (b0, b1, nb, fb) = list[j + k];
-                    if (fb & 1) == 0 && na != nb && a0.max(b0) < a1.min(b1) {
-                        local += 1;
+                    if (bits & (1 << k)) != 0 && (flags[j + k] & 1) == 0 && net[i] != net[j + k] {
+                        illegal += 1;
                     }
                 }
-                // Touch an AVX2 compare so the kernel actually uses the ISA, then
-                // keep the scalar decision for bit-exact interval overlap.
-                let va = unsafe { _mm256_set1_epi32(a0) };
-                let vb = unsafe {
-                    _mm256_set_epi32(
-                        0,
-                        0,
-                        0,
-                        0,
-                        list[j + 3].0,
-                        list[j + 2].0,
-                        list[j + 1].0,
-                        list[j].0,
-                    )
-                };
-                let _ = unsafe { _mm256_cmpgt_epi32(vb, va) };
-                illegal += local;
                 j += 4;
             }
             while j < n {
-                let (b0, b1, nb, fb) = list[j];
-                if (fb & 1) == 0 && na != nb && a0.max(b0) < a1.min(b1) {
+                if (flags[j] & 1) == 0 && net[i] != net[j] && lo[i].max(lo[j]) < hi[i].min(hi[j]) {
                     illegal += 1;
                 }
                 j += 1;
@@ -647,9 +718,41 @@ mod x86 {
         illegal
     }
 
-    #[allow(dead_code)]
-    unsafe fn _keep_sse(p: *const i32) -> __m128i {
-        unsafe { load4_i32(p) }
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn count_intervals_avx2(list: &[(i32, i32, u32, u8)]) -> usize {
+        let (lo, hi, net, flags) = interval_soa(list);
+        let n = list.len();
+        let mut illegal = 0usize;
+        for i in 0..n {
+            if (flags[i] & 1) != 0 {
+                continue;
+            }
+            let mut j = i + 1;
+            let a0 = unsafe { _mm256_set1_epi32(lo[i]) };
+            let a1 = unsafe { _mm256_set1_epi32(hi[i]) };
+            while j + 8 <= n {
+                // SAFETY: 8-wide window is in-bounds.
+                let b0 = unsafe { _mm256_loadu_si256(lo.as_ptr().add(j).cast()) };
+                let b1 = unsafe { _mm256_loadu_si256(hi.as_ptr().add(j).cast()) };
+                let max_lo = unsafe { _mm256_max_epi32(a0, b0) };
+                let min_hi = unsafe { _mm256_min_epi32(a1, b1) };
+                let overlap = unsafe { _mm256_cmpgt_epi32(min_hi, max_lo) };
+                let bits = unsafe { _mm256_movemask_ps(_mm256_castsi256_ps(overlap)) } as u32;
+                for k in 0..8 {
+                    if (bits & (1 << k)) != 0 && (flags[j + k] & 1) == 0 && net[i] != net[j + k] {
+                        illegal += 1;
+                    }
+                }
+                j += 8;
+            }
+            while j < n {
+                if (flags[j] & 1) == 0 && net[i] != net[j] && lo[i].max(lo[j]) < hi[i].min(hi[j]) {
+                    illegal += 1;
+                }
+                j += 1;
+            }
+        }
+        illegal
     }
 }
 
@@ -700,7 +803,43 @@ mod neon {
     }
 
     pub unsafe fn count_intervals_neon(list: &[(i32, i32, u32, u8)]) -> usize {
-        count_illegal_interval_overlaps_scalar(list)
+        let n = list.len();
+        let mut illegal = 0usize;
+        for i in 0..n {
+            let (a0, a1, na, fa) = list[i];
+            if (fa & 1) != 0 {
+                continue;
+            }
+            let mut j = i + 1;
+            let va0 = unsafe { vdupq_n_s32(a0) };
+            let va1 = unsafe { vdupq_n_s32(a1) };
+            while j + 4 <= n {
+                let b0 = [list[j].0, list[j + 1].0, list[j + 2].0, list[j + 3].0];
+                let b1 = [list[j].1, list[j + 1].1, list[j + 2].1, list[j + 3].1];
+                let vb0 = unsafe { vld1q_s32(b0.as_ptr()) };
+                let vb1 = unsafe { vld1q_s32(b1.as_ptr()) };
+                let max_lo = unsafe { vmaxq_s32(va0, vb0) };
+                let min_hi = unsafe { vminq_s32(va1, vb1) };
+                let overlap = unsafe { vcgtq_s32(min_hi, max_lo) };
+                let mut lanes = [0u32; 4];
+                unsafe { vst1q_u32(lanes.as_mut_ptr(), overlap) };
+                for k in 0..4 {
+                    let (_, _, nb, fb) = list[j + k];
+                    if lanes[k] != 0 && (fb & 1) == 0 && na != nb {
+                        illegal += 1;
+                    }
+                }
+                j += 4;
+            }
+            while j < n {
+                let (b0, b1, nb, fb) = list[j];
+                if (fb & 1) == 0 && na != nb && a0.max(b0) < a1.min(b1) {
+                    illegal += 1;
+                }
+                j += 1;
+            }
+        }
+        illegal
     }
 }
 
@@ -749,6 +888,44 @@ mod wasm {
     }
 
     pub unsafe fn count_intervals_simd128(list: &[(i32, i32, u32, u8)]) -> usize {
-        count_illegal_interval_overlaps_scalar(list)
+        let n = list.len();
+        let mut illegal = 0usize;
+        for i in 0..n {
+            let (a0, a1, na, fa) = list[i];
+            if (fa & 1) != 0 {
+                continue;
+            }
+            let mut j = i + 1;
+            let va0 = i32x4_splat(a0);
+            let va1 = i32x4_splat(a1);
+            while j + 4 <= n {
+                let b0 = i32x4(list[j].0, list[j + 1].0, list[j + 2].0, list[j + 3].0);
+                let b1 = i32x4(list[j].1, list[j + 1].1, list[j + 2].1, list[j + 3].1);
+                let max_lo = i32x4_max(va0, b0);
+                let min_hi = i32x4_min(va1, b1);
+                let overlap = i32x4_gt(min_hi, max_lo);
+                for k in 0..4 {
+                    let hit = match k {
+                        0 => u32x4_extract_lane::<0>(overlap) != 0,
+                        1 => u32x4_extract_lane::<1>(overlap) != 0,
+                        2 => u32x4_extract_lane::<2>(overlap) != 0,
+                        _ => u32x4_extract_lane::<3>(overlap) != 0,
+                    };
+                    let (_, _, nb, fb) = list[j + k];
+                    if hit && (fb & 1) == 0 && na != nb {
+                        illegal += 1;
+                    }
+                }
+                j += 4;
+            }
+            while j < n {
+                let (b0, b1, nb, fb) = list[j];
+                if (fb & 1) == 0 && na != nb && a0.max(b0) < a1.min(b1) {
+                    illegal += 1;
+                }
+                j += 1;
+            }
+        }
+        illegal
     }
 }

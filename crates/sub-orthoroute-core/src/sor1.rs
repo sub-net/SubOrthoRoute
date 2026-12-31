@@ -225,6 +225,22 @@ pub fn encode_sor1(d: &RoutedDiagram) -> Result<Vec<u8>, RouteError> {
         payload.extend_from_slice(&net.seg_count.to_le_bytes());
     }
 
+    // 3b. Expected net-to-port memberships (u32 count + u32 ids per net).
+    let mut membership_words = 0usize;
+    for net in &d.nets {
+        membership_words = membership_words
+            .checked_add(1)
+            .and_then(|v| v.checked_add(net.port_ids.len()))
+            .ok_or(RouteError::AllocationLimit)?;
+        if membership_words > MAX_PORTS {
+            return Err(RouteError::PayloadTooLarge);
+        }
+        payload.extend_from_slice(&(net.port_ids.len() as u32).to_le_bytes());
+        for &pid in &net.port_ids {
+            payload.extend_from_slice(&pid.to_le_bytes());
+        }
+    }
+
     // 4. Segments (24 bytes each)
     for s in &d.segments {
         if s.x0 != s.x1 && s.y0 != s.y1 {
@@ -433,7 +449,43 @@ pub fn decode_sor1(bytes: &[u8]) -> Result<RoutedDiagram, RouteError> {
             layer,
             seg_start,
             seg_count,
+            port_ids: Vec::new(),
         });
+    }
+
+    let mut membership_words = 0usize;
+    for net in &mut nets {
+        if pos.checked_add(4).ok_or(RouteError::AllocationLimit)? > payload.len() {
+            return Err(RouteError::TruncatedInput);
+        }
+        let count = r_u32(payload, pos) as usize;
+        pos += 4;
+        membership_words = membership_words
+            .checked_add(1)
+            .and_then(|v| v.checked_add(count))
+            .ok_or(RouteError::AllocationLimit)?;
+        if membership_words > MAX_PORTS {
+            return Err(RouteError::PayloadTooLarge);
+        }
+        let bytes = count.checked_mul(4).ok_or(RouteError::AllocationLimit)?;
+        let end = pos.checked_add(bytes).ok_or(RouteError::AllocationLimit)?;
+        if end > payload.len() {
+            return Err(RouteError::TruncatedInput);
+        }
+        let mut ids = Vec::with_capacity(count);
+        let mut seen = BTreeSet::new();
+        for i in 0..count {
+            let pid = r_u32(payload, pos + i * 4);
+            if !port_ids.contains(&pid) {
+                return Err(RouteError::MissingPort);
+            }
+            if !seen.insert(pid) {
+                return Err(RouteError::DuplicateId);
+            }
+            ids.push(pid);
+        }
+        pos = end;
+        net.port_ids = ids;
     }
 
     let s_start = take(&mut pos, hdr.segment_count as usize, 24)?;
@@ -466,14 +518,22 @@ pub fn decode_sor1(bytes: &[u8]) -> Result<RoutedDiagram, RouteError> {
         });
     }
 
+    let mut covered = vec![false; segments.len()];
     for net in &nets {
         let start = net.seg_start as usize;
         let end = start + net.seg_count as usize;
-        for seg in &segments[start..end] {
+        for (i, seg) in segments[start..end].iter().enumerate() {
+            if covered[start + i] {
+                return Err(RouteError::InvalidGeometry);
+            }
+            covered[start + i] = true;
             if seg.net_id != net.net_id {
                 return Err(RouteError::InvalidGeometry);
             }
         }
+    }
+    if covered.iter().any(|&c| !c) {
+        return Err(RouteError::InvalidGeometry);
     }
 
     let v_start = take(&mut pos, hdr.via_count as usize, 16)?;
