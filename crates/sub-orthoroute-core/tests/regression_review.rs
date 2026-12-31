@@ -1293,3 +1293,195 @@ fn cdt_obstacle_ending_at_i32_max_does_not_panic() {
     });
     assert!(result.is_ok(), "uncached CDT panicked at i32::MAX");
 }
+
+#[test]
+fn tampered_diagram_parent_id_keeps_overlap_and_wire_hit() {
+    let g = synth_graph(2);
+    let mut d = layout_and_route(&g, &RouteOptions::default()).unwrap();
+    d.nodes[1].x = d.nodes[0].x;
+    d.nodes[1].y = d.nodes[0].y;
+    d.nodes[1].w = d.nodes[0].w;
+    d.nodes[1].h = d.nodes[0].h;
+    let n = d.nodes[0];
+    let last_net = d
+        .nets
+        .iter()
+        .max_by_key(|net| net.seg_start + net.seg_count)
+        .map(|net| net.net_id)
+        .unwrap();
+    d.segments.push(sub_orthoroute_core::WireSegment {
+        x0: n.x + 1,
+        y0: n.y + 1,
+        x1: n.x + 1,
+        y1: n.y + (n.h as i32) - 1,
+        net_id: last_net,
+        layer: 0,
+        flags: 0,
+    });
+    if let Some(net) = d
+        .nets
+        .iter_mut()
+        .find(|net| net.seg_start + net.seg_count == (d.segments.len() as u32) - 1)
+    {
+        net.seg_count += 1;
+    }
+    let before = verify_connectivity(&g, &d);
+    assert!(before.node_overlaps > 0, "{before:?}");
+    assert!(before.wire_node_hits > 0, "{before:?}");
+    assert!(!before.certified, "{before:?}");
+
+    d.nodes[1].parent_id = d.nodes[0].id;
+    let after = verify_connectivity(&g, &d);
+    assert!(after.node_overlaps > 0, "{after:?}");
+    assert!(after.wire_node_hits > 0, "{after:?}");
+    assert!(!after.certified, "{after:?}");
+
+    let bytes = encode_sor1(&d).unwrap();
+    let decoded = decode_sor1(&bytes).unwrap();
+    let roundtrip = verify_connectivity(&g, &decoded);
+    assert!(roundtrip.node_overlaps > 0, "{roundtrip:?}");
+    assert!(roundtrip.wire_node_hits > 0, "{roundtrip:?}");
+    assert!(!roundtrip.certified, "{roundtrip:?}");
+}
+
+#[test]
+fn invalid_graph_hierarchy_fails_against_clean_diagram() {
+    let g = synth_graph(2);
+    let d = layout_and_route(&g, &RouteOptions::default()).unwrap();
+    assert!(verify_connectivity(&g, &d).certified);
+
+    let mut bad = g.clone();
+    bad.nodes[0].parent_id = bad.nodes[0].id;
+    let cert = verify_connectivity(&bad, &d);
+    assert!(!cert.certified, "{cert:?}");
+
+    bad.nodes[0].parent_id = 99;
+    let cert = verify_connectivity(&bad, &d);
+    assert!(!cert.certified, "{cert:?}");
+
+    bad.nodes[0].parent_id = bad.nodes[1].id;
+    bad.nodes[1].parent_id = bad.nodes[0].id;
+    let cert = verify_connectivity(&bad, &d);
+    assert!(!cert.certified, "{cert:?}");
+}
+
+#[test]
+fn sentinel_max_node_id_is_rejected_everywhere() {
+    let g = PortGraph {
+        nodes: vec![NodeSpec {
+            id: u32::MAX,
+            parent_id: u32::MAX,
+            width: 8,
+            height: 6,
+            kind: 0,
+            depth_priority: 1,
+        }],
+        ports: Vec::new(),
+        nets: Vec::new(),
+    };
+    assert_eq!(
+        layout_and_route(&g, &RouteOptions::default()).unwrap_err(),
+        RouteError::InvalidGraph
+    );
+
+    let clean_g = PortGraph {
+        nodes: vec![NodeSpec {
+            id: 0,
+            parent_id: u32::MAX,
+            width: 8,
+            height: 6,
+            kind: 0,
+            depth_priority: 1,
+        }],
+        ports: Vec::new(),
+        nets: Vec::new(),
+    };
+    let mut d = layout_and_route(&clean_g, &RouteOptions::default()).unwrap();
+    d.nodes[0].id = u32::MAX;
+    d.nodes[0].parent_id = u32::MAX;
+    let cert = verify_connectivity(&clean_g, &d);
+    assert!(!cert.certified, "{cert:?}");
+    let recon = verify_routed_diagram(&d);
+    assert!(!recon.certified, "{recon:?}");
+
+    let clean = layout_and_route(&clean_g, &RouteOptions::default()).unwrap();
+    let cert = verify_connectivity(&g, &clean);
+    assert!(!cert.certified, "{cert:?}");
+
+    let mut bytes = encode_sor1(&clean).unwrap();
+    bytes[64..68].copy_from_slice(&u32::MAX.to_le_bytes());
+    bytes[68..72].copy_from_slice(&u32::MAX.to_le_bytes());
+    recrc(&mut bytes);
+    assert_eq!(decode_sor1(&bytes).unwrap_err(), RouteError::InvalidGraph);
+}
+
+#[test]
+fn cdt_sleeve_ortho_wide_obstacle_does_not_panic() {
+    let corners = [(-10, 0), (i32::MAX, 0), (i32::MAX, 8), (-10, 8)];
+    let result = std::panic::catch_unwind(|| {
+        sub_orthoroute_core::cdt::route_cdt_sleeve_ortho((-20, 4), (i32::MAX, 20), &corners)
+    });
+    assert!(
+        result.is_ok(),
+        "route_cdt_sleeve_ortho panicked on x=-10..i32::MAX"
+    );
+}
+
+#[test]
+fn million_tall_three_node_single_layer_routes_fast() {
+    let mut nodes = Vec::new();
+    let mut ports = Vec::new();
+    let mut nets = Vec::new();
+    for i in 0..3 {
+        nodes.push(NodeSpec {
+            id: i,
+            parent_id: u32::MAX,
+            width: 8,
+            height: 1_000_000,
+            kind: 0,
+            depth_priority: 1,
+        });
+        ports.push(PortSpec {
+            id: 100 + i * 2,
+            node_id: i,
+            side: Side::South,
+            offset: 1,
+            group_id: 1,
+            fixed_order: false,
+        });
+        ports.push(PortSpec {
+            id: 100 + i * 2 + 1,
+            node_id: i,
+            side: Side::North,
+            offset: 1,
+            group_id: 2,
+            fixed_order: false,
+        });
+    }
+    for i in 0..2 {
+        nets.push(NetSpec {
+            id: i,
+            port_ids: vec![100 + i * 2, 100 + (i + 1) * 2 + 1],
+            kind: 0,
+            preferred_layer: 0,
+        });
+    }
+    let g = PortGraph { nodes, ports, nets };
+    let t0 = std::time::Instant::now();
+    let d = layout_and_route(
+        &g,
+        &RouteOptions {
+            layer_count: 1,
+            mode: RouteMode::BusRail,
+            ..RouteOptions::default()
+        },
+    )
+    .unwrap();
+    let elapsed = t0.elapsed();
+    let cert = verify_connectivity(&g, &d);
+    assert!(cert.certified, "{cert:?}");
+    assert!(
+        elapsed.as_secs() < 5,
+        "1_000_000-tall 3-node route took {elapsed:?}"
+    );
+}

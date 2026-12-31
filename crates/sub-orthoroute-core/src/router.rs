@@ -223,33 +223,62 @@ fn planned_paths_block_ports(
     false
 }
 
-fn outward_coords(origin: i32, lo: i32, hi: i32) -> Vec<i32> {
-    let mut out = Vec::new();
-    if lo > hi {
-        return out;
+/// Lazy outward walk from `origin` across `[lo, hi]`. Yields left, then right, at each step.
+struct OutwardCoords {
+    origin: i64,
+    lo: i64,
+    hi: i64,
+    delta: u32,
+    emit_right: bool,
+    finished: bool,
+}
+
+fn outward_coords(origin: i32, lo: i32, hi: i32) -> OutwardCoords {
+    OutwardCoords {
+        origin: i64::from(origin),
+        lo: i64::from(lo),
+        hi: i64::from(hi),
+        delta: 1,
+        emit_right: false,
+        finished: lo > hi,
     }
-    let mut delta = 1i32;
-    loop {
-        let left = origin.checked_sub(delta);
-        let right = origin.checked_add(delta);
-        if let Some(x) = left {
-            if x >= lo && x <= hi {
-                out.push(x);
+}
+
+impl Iterator for OutwardCoords {
+    type Item = i32;
+
+    fn next(&mut self) -> Option<i32> {
+        while !self.finished {
+            let delta = i64::from(self.delta);
+            if !self.emit_right {
+                self.emit_right = true;
+                let left = self.origin - delta;
+                if left >= self.lo && left <= self.hi {
+                    return Some(left as i32);
+                }
+                continue;
+            }
+            self.emit_right = false;
+            let left = self.origin - delta;
+            let right = self.origin + delta;
+            let emit = if right >= self.lo && right <= self.hi {
+                Some(right as i32)
+            } else {
+                None
+            };
+            let left_done = left < self.lo;
+            let right_done = right > self.hi;
+            if self.delta == u32::MAX || (left_done && right_done) {
+                self.finished = true;
+            } else {
+                self.delta += 1;
+            }
+            if emit.is_some() {
+                return emit;
             }
         }
-        if let Some(x) = right {
-            if x >= lo && x <= hi {
-                out.push(x);
-            }
-        }
-        let left_done = left.map(|x| x < lo).unwrap_or(true);
-        let right_done = right.map(|x| x > hi).unwrap_or(true);
-        if (left_done && right_done) || delta == i32::MAX {
-            break;
-        }
-        delta += 1;
+        None
     }
-    out
 }
 
 fn port_keepouts(ports: &[PlacedPort], nets: &[crate::NetSpec]) -> Vec<(i32, i32, u32)> {

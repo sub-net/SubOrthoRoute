@@ -611,17 +611,19 @@ pub fn route_cdt_sleeve_ortho(
     // Reconstruct axis-aligned boxes from 4-corner groups when the caller packs them that way.
     if obstacle_corners.len() >= 4 && obstacle_corners.len().is_multiple_of(4) {
         for chunk in obstacle_corners.as_chunks::<4>().0 {
-            let min_x = chunk.iter().map(|p| p.0).min().unwrap_or(0);
-            let max_x = chunk.iter().map(|p| p.0).max().unwrap_or(0);
-            let min_y = chunk.iter().map(|p| p.1).min().unwrap_or(0);
-            let max_y = chunk.iter().map(|p| p.1).max().unwrap_or(0);
+            let min_x = chunk.iter().map(|p| i64::from(p.0)).min().unwrap_or(0);
+            let max_x = chunk.iter().map(|p| i64::from(p.0)).max().unwrap_or(0);
+            let min_y = chunk.iter().map(|p| i64::from(p.1)).min().unwrap_or(0);
+            let max_y = chunk.iter().map(|p| i64::from(p.1)).max().unwrap_or(0);
+            let w = (max_x - min_x - 2).max(1).min(i64::from(u32::MAX)) as u32;
+            let h = (max_y - min_y - 2).max(1).min(i64::from(u32::MAX)) as u32;
             nodes.push(PlacedNode {
                 id: 0,
                 parent_id: u32::MAX,
-                x: min_x + 1,
-                y: min_y + 1,
-                w: (max_x - min_x - 2).max(1) as u32,
-                h: (max_y - min_y - 2).max(1) as u32,
+                x: clamp_i64_i32(min_x + 1),
+                y: clamp_i64_i32(min_y + 1),
+                w,
+                h,
                 kind: 0,
                 rank_score: 0,
             });

@@ -61,30 +61,39 @@ fn parent_index_vec(
         .collect()
 }
 
-/// O(N) check: unique IDs, no self-parent, no dangling parent, no cycles.
-pub(crate) fn placed_hierarchy_is_valid(nodes: &[crate::PlacedNode]) -> bool {
-    let n = nodes.len();
+/// O(N) check: `id != u32::MAX`, unique IDs, no self-parent, no dangling parent, no cycles.
+fn hierarchy_pairs_are_valid(
+    n: usize,
+    id_at: impl Fn(usize) -> u32,
+    parent_at: impl Fn(usize) -> u32,
+) -> bool {
     if n == 0 {
         return true;
     }
     let mut id_to_idx: BTreeMap<u32, usize> = BTreeMap::new();
-    for (i, node) in nodes.iter().enumerate() {
-        if id_to_idx.insert(node.id, i).is_some() {
+    for i in 0..n {
+        let id = id_at(i);
+        if id == u32::MAX {
+            return false;
+        }
+        if id_to_idx.insert(id, i).is_some() {
             return false;
         }
     }
     let mut parent_idx = vec![None; n];
-    for (i, node) in nodes.iter().enumerate() {
-        if node.parent_id == u32::MAX {
+    for (i, slot) in parent_idx.iter_mut().enumerate() {
+        let id = id_at(i);
+        let parent_id = parent_at(i);
+        if parent_id == u32::MAX {
             continue;
         }
-        if node.parent_id == node.id {
+        if parent_id == id {
             return false;
         }
-        let Some(&p) = id_to_idx.get(&node.parent_id) else {
+        let Some(&p) = id_to_idx.get(&parent_id) else {
             return false;
         };
-        parent_idx[i] = Some(p);
+        *slot = Some(p);
     }
     // 0 = unseen, 1 = on the current walk, 2 = finished.
     let mut color = vec![0u8; n];
@@ -116,6 +125,35 @@ pub(crate) fn placed_hierarchy_is_valid(nodes: &[crate::PlacedNode]) -> bool {
                 Some(p) => cur = p,
                 None => break,
             }
+        }
+    }
+    true
+}
+
+/// O(N) check: `id != u32::MAX`, unique IDs, no self-parent, no dangling parent, no cycles.
+pub(crate) fn placed_hierarchy_is_valid(nodes: &[crate::PlacedNode]) -> bool {
+    hierarchy_pairs_are_valid(nodes.len(), |i| nodes[i].id, |i| nodes[i].parent_id)
+}
+
+/// O(N) check of the supplied graph hierarchy, matching `placed_hierarchy_is_valid`.
+pub(crate) fn graph_hierarchy_is_valid(nodes: &[NodeSpec]) -> bool {
+    hierarchy_pairs_are_valid(nodes.len(), |i| nodes[i].id, |i| nodes[i].parent_id)
+}
+
+fn graph_diagram_parents_agree(graph: &PortGraph, diagram: &RoutedDiagram) -> bool {
+    if diagram.nodes.len() != graph.nodes.len() {
+        return false;
+    }
+    let mut graph_parents: BTreeMap<u32, u32> = BTreeMap::new();
+    for node in &graph.nodes {
+        if graph_parents.insert(node.id, node.parent_id).is_some() {
+            return false;
+        }
+    }
+    for node in &diagram.nodes {
+        match graph_parents.get(&node.id) {
+            Some(&parent_id) if parent_id == node.parent_id => {}
+            _ => return false,
         }
     }
     true
@@ -182,12 +220,11 @@ fn count_node_overlaps_simd(diagram: &RoutedDiagram) -> usize {
     simd::count_aabb_overlaps(&xs, &ys, &xe, &ye)
 }
 
-fn count_node_overlaps(diagram: &RoutedDiagram) -> usize {
+fn count_node_overlaps(diagram: &RoutedDiagram, hierarchy_ok: bool) -> usize {
     let n = diagram.nodes.len();
     if n < 2 {
         return 0;
     }
-    let hierarchy_ok = placed_hierarchy_is_valid(&diagram.nodes);
     let hierarchical = diagram.nodes.iter().any(|node| node.parent_id != u32::MAX);
     let overflow = diagram.nodes.iter().any(|node| !node_aabb_fits_i32(node));
     if hierarchy_ok && !hierarchical && !overflow {
@@ -249,8 +286,7 @@ fn count_illegal_shared(diagram: &RoutedDiagram) -> usize {
     illegal
 }
 
-fn count_wire_node_hits(diagram: &RoutedDiagram) -> usize {
-    let hierarchy_ok = placed_hierarchy_is_valid(&diagram.nodes);
+fn count_wire_node_hits(diagram: &RoutedDiagram, hierarchy_ok: bool) -> usize {
     let id_to_idx = node_id_index(&diagram.nodes);
     let parent_idx = parent_index_vec(&diagram.nodes, &id_to_idx);
     let is_parent = is_parent_flags(&parent_idx, hierarchy_ok);
@@ -319,13 +355,15 @@ pub fn verify_routed_diagram(diagram: &RoutedDiagram) -> CertificateReport {
 
 /// Verify all certificate invariants strictly from emitted geometry.
 pub fn verify_connectivity(graph: &PortGraph, diagram: &RoutedDiagram) -> CertificateReport {
-    let hierarchy_ok = placed_hierarchy_is_valid(&diagram.nodes);
-    let mut node_overlaps = count_node_overlaps(diagram);
+    let hierarchy_ok = graph_hierarchy_is_valid(&graph.nodes)
+        && placed_hierarchy_is_valid(&diagram.nodes)
+        && graph_diagram_parents_agree(graph, diagram);
+    let mut node_overlaps = count_node_overlaps(diagram, hierarchy_ok);
     if !hierarchy_ok && diagram.nodes.len() < 2 {
         node_overlaps = node_overlaps.saturating_add(1);
     }
     let illegal_shared = count_illegal_shared(diagram);
-    let wire_node_hits = count_wire_node_hits(diagram);
+    let wire_node_hits = count_wire_node_hits(diagram, hierarchy_ok);
 
     let mut point_id: BTreeMap<(i32, i32, u8), usize> = BTreeMap::new();
     fn get_id(point_id: &mut BTreeMap<(i32, i32, u8), usize>, pt: (i32, i32, u8)) -> usize {

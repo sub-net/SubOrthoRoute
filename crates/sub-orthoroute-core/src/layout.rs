@@ -20,6 +20,9 @@ pub fn validate_graph(graph: &PortGraph) -> Result<(), RouteError> {
         if !node_ids.insert(n.id) {
             return Err(RouteError::DuplicateId);
         }
+        if n.id == u32::MAX {
+            return Err(RouteError::InvalidGraph);
+        }
         if n.width == 0 || n.height == 0 {
             return Err(RouteError::ZeroSizeNode);
         }

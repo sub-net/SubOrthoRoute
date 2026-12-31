@@ -385,6 +385,9 @@ pub fn decode_sor1(bytes: &[u8]) -> Result<RoutedDiagram, RouteError> {
         if !node_ids.insert(id) {
             return Err(RouteError::DuplicateId);
         }
+        if id == u32::MAX {
+            return Err(RouteError::InvalidGraph);
+        }
         nodes.push(PlacedNode {
             id,
             parent_id: r_u32(payload, o + 4),
