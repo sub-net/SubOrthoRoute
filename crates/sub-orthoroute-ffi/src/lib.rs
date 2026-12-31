@@ -262,7 +262,7 @@ mod tests {
     use super::*;
     use sub_orthoroute_core::{
         crc32c, layout_and_route, verify_connectivity, NetSpec, NodeSpec, PlacedNode, PlacedPort,
-        PortGraph, PortSpec, RoutedNet, TilePyramid, WireSegment,
+        PortGraph, PortSpec, RoutedNet, TilePyramid, Via, WireSegment,
     };
 
     #[test]
@@ -1160,6 +1160,189 @@ mod tests {
         for layer in [0u8, 1] {
             for split in [false, true] {
                 let bytes = own_net_interior_port_bytes(layer, split);
+                let mut certified = 0u8;
+                let rc =
+                    unsafe { sub_orthoroute_verify(bytes.as_ptr(), bytes.len(), &mut certified) };
+                assert_eq!(rc, SUB_ORTHOROUTE_OK);
+                assert_eq!(certified, 1);
+            }
+        }
+    }
+
+    fn split_y22_layer_bridge_bytes(
+        layer_a: u8,
+        layer_b: u8,
+        port_ids: Vec<u32>,
+        with_via: bool,
+    ) -> Vec<u8> {
+        let mut diagram = sub_orthoroute_core::RoutedDiagram {
+            flags: 0,
+            route_mode: RouteMode::BusRail,
+            layer_count: 2,
+            tile_size_m: 1.0,
+            target_aspect_ratio: 0.0,
+            bounds_w: 32,
+            bounds_h: 32,
+            crossing_count: 0,
+            nodes: vec![
+                PlacedNode {
+                    id: 0,
+                    parent_id: u32::MAX,
+                    x: 0,
+                    y: 0,
+                    w: 8,
+                    h: 6,
+                    kind: 0,
+                    rank_score: 0,
+                },
+                PlacedNode {
+                    id: 1,
+                    parent_id: u32::MAX,
+                    x: 20,
+                    y: 0,
+                    w: 8,
+                    h: 6,
+                    kind: 0,
+                    rank_score: 0,
+                },
+                PlacedNode {
+                    id: 3,
+                    parent_id: u32::MAX,
+                    x: 10,
+                    y: 22,
+                    w: 8,
+                    h: 6,
+                    kind: 0,
+                    rank_score: 0,
+                },
+            ],
+            ports: vec![
+                PlacedPort {
+                    id: 1,
+                    node_id: 0,
+                    group_id: 1,
+                    side: Side::South,
+                    flags: 1,
+                    offset: 4,
+                    x: 4,
+                    y: 6,
+                },
+                PlacedPort {
+                    id: 2,
+                    node_id: 1,
+                    group_id: 1,
+                    side: Side::South,
+                    flags: 1,
+                    offset: 4,
+                    x: 24,
+                    y: 6,
+                },
+                PlacedPort {
+                    id: 4,
+                    node_id: 3,
+                    group_id: 2,
+                    side: Side::North,
+                    flags: 1,
+                    offset: 4,
+                    x: 14,
+                    y: 22,
+                },
+            ],
+            nets: vec![RoutedNet {
+                net_id: 0,
+                kind: 0,
+                layer: layer_a,
+                seg_start: 0,
+                seg_count: 4,
+                port_ids,
+            }],
+            segments: vec![
+                WireSegment {
+                    x0: 4,
+                    y0: 6,
+                    x1: 4,
+                    y1: 22,
+                    net_id: 0,
+                    layer: layer_a,
+                    flags: 0,
+                },
+                WireSegment {
+                    x0: 4,
+                    y0: 22,
+                    x1: 14,
+                    y1: 22,
+                    net_id: 0,
+                    layer: layer_a,
+                    flags: 0,
+                },
+                WireSegment {
+                    x0: 14,
+                    y0: 22,
+                    x1: 24,
+                    y1: 22,
+                    net_id: 0,
+                    layer: layer_b,
+                    flags: 0,
+                },
+                WireSegment {
+                    x0: 24,
+                    y0: 22,
+                    x1: 24,
+                    y1: 6,
+                    net_id: 0,
+                    layer: layer_b,
+                    flags: 0,
+                },
+            ],
+            vias: Vec::new(),
+            cells: Vec::new(),
+            pyramid: TilePyramid {
+                max_zoom: 0,
+                tiles: Vec::new(),
+            },
+        };
+        if with_via {
+            diagram.vias.push(Via {
+                x: 14,
+                y: 22,
+                net_id: 0,
+                from_layer: 0,
+                to_layer: 1,
+            });
+        }
+        encode_sor1(&diagram).expect("split y=22 layer bridge must encode")
+    }
+
+    fn port_orders_124() -> [Vec<u32>; 6] {
+        [
+            vec![1, 2, 4],
+            vec![1, 4, 2],
+            vec![2, 1, 4],
+            vec![2, 4, 1],
+            vec![4, 1, 2],
+            vec![4, 2, 1],
+        ]
+    }
+
+    #[test]
+    fn ffi_verify_rejects_split_y22_layer_bridge_without_via() {
+        for (layer_a, layer_b) in [(0u8, 1u8), (1, 0)] {
+            for port_ids in port_orders_124() {
+                let bytes = split_y22_layer_bridge_bytes(layer_a, layer_b, port_ids, false);
+                let mut certified = 1u8;
+                let rc =
+                    unsafe { sub_orthoroute_verify(bytes.as_ptr(), bytes.len(), &mut certified) };
+                assert_eq!(rc, SUB_ORTHOROUTE_OK);
+                assert_eq!(certified, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn ffi_verify_accepts_split_y22_layer_bridge_with_via() {
+        for (layer_a, layer_b) in [(0u8, 1u8), (1, 0)] {
+            for port_ids in port_orders_124() {
+                let bytes = split_y22_layer_bridge_bytes(layer_a, layer_b, port_ids, true);
                 let mut certified = 0u8;
                 let rc =
                     unsafe { sub_orthoroute_verify(bytes.as_ptr(), bytes.len(), &mut certified) };

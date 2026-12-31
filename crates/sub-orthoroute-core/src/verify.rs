@@ -832,28 +832,130 @@ fn collect_port_root_sets(
     (port_roots, missing_ports)
 }
 
-/// Ports that share any touched root belong to one connected component.
-fn missing_links_from_port_roots(port_roots: &[BTreeSet<usize>], missing_ports: usize) -> usize {
-    let n = port_roots.len();
-    let mut uf = UnionFind::new(n);
-    let mut root_ports: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for (i, roots) in port_roots.iter().enumerate() {
-        for &root in roots {
-            root_ports.entry(root).or_default().push(i);
-        }
-    }
-    for ports in root_ports.values() {
-        for pair in ports.windows(2) {
-            uf.union(pair[0], pair[1]);
-        }
-    }
-    let mut components = BTreeSet::new();
-    for (i, roots) in port_roots.iter().enumerate() {
+/// Distinct non-empty port root sets, in canonical `BTreeSet` order.
+fn distinct_nonempty_root_sets(port_roots: &[BTreeSet<usize>]) -> BTreeSet<BTreeSet<usize>> {
+    let mut sets = BTreeSet::new();
+    for roots in port_roots {
         if !roots.is_empty() {
-            components.insert(uf.find(i));
+            sets.insert(roots.clone());
         }
     }
-    (components.len() + missing_ports).saturating_sub(1)
+    sets
+}
+
+/// Force every singleton `{r}` into the cover and drop every set that contains `r`.
+fn unit_propagate_hitting_set(sets: &mut BTreeSet<BTreeSet<usize>>) -> usize {
+    let mut k = 0usize;
+    while let Some(singleton) = sets.iter().find(|s| s.len() == 1).cloned() {
+        let Some(&root) = singleton.iter().next() else {
+            break;
+        };
+        k += 1;
+        sets.retain(|s| !s.contains(&root));
+    }
+    k
+}
+
+/// Smallest root ID that appears in every remaining set, if one exists.
+fn common_hitting_root(sets: &BTreeSet<BTreeSet<usize>>) -> Option<usize> {
+    let first = sets.iter().next()?;
+    first
+        .iter()
+        .copied()
+        .find(|&root| sets.iter().all(|s| s.contains(&root)))
+}
+
+/// Greedy hitting set: most uncovered hits, then smallest root ID.
+fn greedy_hitting_set_size(sets: &BTreeSet<BTreeSet<usize>>) -> usize {
+    let mut remaining: Vec<BTreeSet<usize>> = sets.iter().cloned().collect();
+    let mut k = 0usize;
+    while !remaining.is_empty() {
+        let mut counts: BTreeMap<usize, usize> = BTreeMap::new();
+        for set in &remaining {
+            for &root in set {
+                *counts.entry(root).or_insert(0) += 1;
+            }
+        }
+        let mut best_root = None;
+        let mut best_count = 0usize;
+        for (&root, &count) in &counts {
+            if count > best_count {
+                best_count = count;
+                best_root = Some(root);
+            }
+        }
+        let Some(root) = best_root else {
+            break;
+        };
+        k += 1;
+        remaining.retain(|s| !s.contains(&root));
+    }
+    k
+}
+
+fn hitting_set_lower_bound(sets: &BTreeSet<BTreeSet<usize>>) -> usize {
+    let max_sz = sets.iter().map(BTreeSet::len).max().unwrap_or(1).max(1);
+    sets.len().div_ceil(max_sz)
+}
+
+fn branch_smallest_set(sets: &BTreeSet<BTreeSet<usize>>, chosen: usize, best: &mut usize) {
+    if chosen >= *best {
+        return;
+    }
+    if sets.is_empty() {
+        *best = chosen;
+        return;
+    }
+    if chosen + hitting_set_lower_bound(sets) >= *best {
+        return;
+    }
+    let Some(smallest) = sets
+        .iter()
+        .min_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)))
+    else {
+        return;
+    };
+    let candidates: Vec<usize> = smallest.iter().copied().collect();
+    for root in candidates {
+        let next: BTreeSet<BTreeSet<usize>> = sets
+            .iter()
+            .filter(|s| !s.contains(&root))
+            .cloned()
+            .collect();
+        branch_smallest_set(&next, chosen + 1, best);
+    }
+}
+
+/// Exact minimum hitting set. Order-independent over ports, layers, and root IDs.
+fn exact_min_hitting_set_size(sets: &BTreeSet<BTreeSet<usize>>) -> usize {
+    let mut best = greedy_hitting_set_size(sets);
+    branch_smallest_set(sets, 0, &mut best);
+    best
+}
+
+fn min_hitting_set_size(sets: &BTreeSet<BTreeSet<usize>>) -> usize {
+    let mut remaining = sets.clone();
+    let k = unit_propagate_hitting_set(&mut remaining);
+    if remaining.is_empty() {
+        return k;
+    }
+    if common_hitting_root(&remaining).is_some() {
+        return k + 1;
+    }
+    if remaining.len() > 24 {
+        return k + greedy_hitting_set_size(&remaining);
+    }
+    k + exact_min_hitting_set_size(&remaining)
+}
+
+/// Minimum conductor roots that hit every wired port. A port never joins two roots.
+fn missing_links_from_port_roots(port_roots: &[BTreeSet<usize>], missing_ports: usize) -> usize {
+    let sets = distinct_nonempty_root_sets(port_roots);
+    if sets.is_empty() {
+        return missing_ports.saturating_sub(1);
+    }
+    let k = min_hitting_set_size(&sets);
+    (k + missing_ports).saturating_sub(1)
 }
 
 fn own_port_missing(
@@ -1038,4 +1140,62 @@ pub fn verify_connectivity(graph: &PortGraph, diagram: &RoutedDiagram) -> Certif
 #[allow(dead_code)]
 fn _side_keep() -> Side {
     Side::North
+}
+
+#[cfg(test)]
+mod missing_links_from_port_roots_tests {
+    use super::*;
+
+    fn roots(ids: &[usize]) -> BTreeSet<usize> {
+        ids.iter().copied().collect()
+    }
+
+    fn permute3(items: [BTreeSet<usize>; 3]) -> [[BTreeSet<usize>; 3]; 6] {
+        let [a, b, c] = items;
+        [
+            [a.clone(), b.clone(), c.clone()],
+            [a.clone(), c.clone(), b.clone()],
+            [b.clone(), a.clone(), c.clone()],
+            [b.clone(), c.clone(), a.clone()],
+            [c.clone(), a.clone(), b.clone()],
+            [c, b, a],
+        ]
+    }
+
+    #[test]
+    fn triangle_root_sets_need_one_missing_link_under_permutations() {
+        let sets = [roots(&[0, 1]), roots(&[1, 2]), roots(&[0, 2])];
+        for perm in permute3(sets) {
+            assert_eq!(
+                missing_links_from_port_roots(&perm, 0),
+                1,
+                "triangle hitting set must stay 1 for {perm:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn split_layer_port_roots_need_one_missing_link_under_permutations() {
+        let sets = [roots(&[0]), roots(&[0, 1]), roots(&[1])];
+        for perm in permute3(sets) {
+            assert_eq!(
+                missing_links_from_port_roots(&perm, 0),
+                1,
+                "split-layer roots must stay 1 for {perm:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn shared_single_root_needs_no_missing_link() {
+        let sets = [roots(&[7]), roots(&[7]), roots(&[7])];
+        assert_eq!(missing_links_from_port_roots(&sets, 0), 0);
+    }
+
+    #[test]
+    fn empty_root_sets_use_missing_ports() {
+        let sets = [BTreeSet::new(), BTreeSet::new()];
+        assert_eq!(missing_links_from_port_roots(&sets, 2), 1);
+        assert_eq!(missing_links_from_port_roots(&[], 0), 0);
+    }
 }

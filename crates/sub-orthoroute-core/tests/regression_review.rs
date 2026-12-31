@@ -3490,3 +3490,78 @@ fn own_net_interior_port_is_subdivision_invariant() {
         }
     }
 }
+
+fn split_y22_layer_bridge_fixture(
+    layer_a: u8,
+    layer_b: u8,
+    port_ids: Vec<u32>,
+    with_via: bool,
+) -> (PortGraph, RoutedDiagram) {
+    let (mut g, mut d) = own_net_interior_port_fixture(layer_a, true);
+    g.nets[0].port_ids = port_ids.clone();
+    d.nets[0].port_ids = port_ids;
+    d.nets[0].layer = layer_a;
+    d.segments[0].layer = layer_a;
+    d.segments[1].layer = layer_a;
+    d.segments[2].layer = layer_b;
+    d.segments[3].layer = layer_b;
+    if with_via {
+        d.vias.push(Via {
+            x: 14,
+            y: 22,
+            net_id: 0,
+            from_layer: 0,
+            to_layer: 1,
+        });
+    }
+    (g, d)
+}
+
+fn assert_layer_bridge_uncertified(cert: &sub_orthoroute_core::CertificateReport) {
+    assert!(!cert.certified, "{cert:?}");
+    assert_eq!(cert.missing_links, 1, "{cert:?}");
+    assert_eq!(cert.unintended_shorts, 0, "{cert:?}");
+}
+
+fn port_orders_124() -> [Vec<u32>; 6] {
+    [
+        vec![1, 2, 4],
+        vec![1, 4, 2],
+        vec![2, 1, 4],
+        vec![2, 4, 1],
+        vec![4, 1, 2],
+        vec![4, 2, 1],
+    ]
+}
+
+#[test]
+fn split_y22_layer_bridge_without_via_is_uncertified() {
+    for (layer_a, layer_b) in [(0u8, 1u8), (1, 0)] {
+        for port_ids in port_orders_124() {
+            let (g, d) = split_y22_layer_bridge_fixture(layer_a, layer_b, port_ids.clone(), false);
+            assert_layer_bridge_uncertified(&verify_connectivity(&g, &d));
+            assert_layer_bridge_uncertified(&verify_routed_diagram(&d));
+
+            let bytes = encode_sor1(&d).expect("split y=22 layer bridge must encode");
+            let decoded = decode_sor1(&bytes).expect("split y=22 layer bridge SOR1 must decode");
+            assert_layer_bridge_uncertified(&verify_connectivity(&g, &decoded));
+            assert_layer_bridge_uncertified(&verify_routed_diagram(&decoded));
+        }
+    }
+}
+
+#[test]
+fn split_y22_layer_bridge_with_via_certifies() {
+    for (layer_a, layer_b) in [(0u8, 1u8), (1, 0)] {
+        for port_ids in port_orders_124() {
+            let (g, d) = split_y22_layer_bridge_fixture(layer_a, layer_b, port_ids.clone(), true);
+            assert_certified_clean(&verify_connectivity(&g, &d));
+            assert_certified_clean(&verify_routed_diagram(&d));
+
+            let bytes = encode_sor1(&d).expect("split y=22 via bridge must encode");
+            let decoded = decode_sor1(&bytes).expect("split y=22 via bridge SOR1 must decode");
+            assert_certified_clean(&verify_connectivity(&g, &decoded));
+            assert_certified_clean(&verify_routed_diagram(&decoded));
+        }
+    }
+}
