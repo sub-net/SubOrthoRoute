@@ -17,16 +17,16 @@ use crate::{
 
 type IntervalMap = BTreeMap<(i32, u8), Vec<(i32, i32, u32)>>;
 
-fn escape_point(p: &PlacedPort) -> (i32, i32) {
-    escape_point_lane(p, 1)
+fn escape_point_lane(p: &PlacedPort, lane: i32) -> Option<(i32, i32)> {
+    let (dx, dy) = p.side.normal();
+    Some((
+        p.x.checked_add(dx.checked_mul(lane)?)?,
+        p.y.checked_add(dy.checked_mul(lane)?)?,
+    ))
 }
 
-fn escape_point_lane(p: &PlacedPort, lane: i32) -> (i32, i32) {
-    let (dx, dy) = p.side.normal();
-    (
-        p.x.saturating_add(dx.saturating_mul(lane)),
-        p.y.saturating_add(dy.saturating_mul(lane)),
-    )
+fn require_escape(p: &PlacedPort) -> Result<(i32, i32), RouteError> {
+    escape_point_lane(p, 1).ok_or(RouteError::RoutingFailed)
 }
 
 fn column_hits_node(nodes: &[PlacedNode], x: i32, y0: i32, y1: i32) -> bool {
@@ -45,32 +45,33 @@ fn checked_add_i32(a: i32, b: i32) -> Result<i32, RouteError> {
     a.checked_add(b).ok_or(RouteError::InvalidGraph)
 }
 
-fn translate_diagram(diagram: &mut RoutedDiagram, dx: i32, dy: i32) {
+fn translate_diagram(diagram: &mut RoutedDiagram, dx: i32, dy: i32) -> Result<(), RouteError> {
     for n in &mut diagram.nodes {
-        n.x = n.x.saturating_add(dx);
-        n.y = n.y.saturating_add(dy);
+        n.x = n.x.checked_add(dx).ok_or(RouteError::InvalidGraph)?;
+        n.y = n.y.checked_add(dy).ok_or(RouteError::InvalidGraph)?;
     }
     for p in &mut diagram.ports {
-        p.x = p.x.saturating_add(dx);
-        p.y = p.y.saturating_add(dy);
+        p.x = p.x.checked_add(dx).ok_or(RouteError::InvalidGraph)?;
+        p.y = p.y.checked_add(dy).ok_or(RouteError::InvalidGraph)?;
     }
     for s in &mut diagram.segments {
-        s.x0 = s.x0.saturating_add(dx);
-        s.y0 = s.y0.saturating_add(dy);
-        s.x1 = s.x1.saturating_add(dx);
-        s.y1 = s.y1.saturating_add(dy);
+        s.x0 = s.x0.checked_add(dx).ok_or(RouteError::InvalidGraph)?;
+        s.y0 = s.y0.checked_add(dy).ok_or(RouteError::InvalidGraph)?;
+        s.x1 = s.x1.checked_add(dx).ok_or(RouteError::InvalidGraph)?;
+        s.y1 = s.y1.checked_add(dy).ok_or(RouteError::InvalidGraph)?;
     }
     for v in &mut diagram.vias {
-        v.x = v.x.saturating_add(dx);
-        v.y = v.y.saturating_add(dy);
+        v.x = v.x.checked_add(dx).ok_or(RouteError::InvalidGraph)?;
+        v.y = v.y.checked_add(dy).ok_or(RouteError::InvalidGraph)?;
     }
     for c in &mut diagram.cells {
-        c.x = c.x.saturating_add(dx);
-        c.y = c.y.saturating_add(dy);
+        c.x = c.x.checked_add(dx).ok_or(RouteError::InvalidGraph)?;
+        c.y = c.y.checked_add(dy).ok_or(RouteError::InvalidGraph)?;
     }
+    Ok(())
 }
 
-fn diagram_extents(diagram: &RoutedDiagram) -> (i32, i32, i32, i32) {
+fn diagram_extents(diagram: &RoutedDiagram) -> Result<(i32, i32, i32, i32), RouteError> {
     let mut min_x = 0i32;
     let mut min_y = 0i32;
     let mut max_x = 0i32;
@@ -84,8 +85,10 @@ fn diagram_extents(diagram: &RoutedDiagram) -> (i32, i32, i32, i32) {
     for n in &diagram.nodes {
         see(n.x, n.y);
         see(
-            n.x.saturating_add(n.w as i32),
-            n.y.saturating_add(n.h as i32),
+            n.x.checked_add(n.w as i32)
+                .ok_or(RouteError::InvalidGraph)?,
+            n.y.checked_add(n.h as i32)
+                .ok_or(RouteError::InvalidGraph)?,
         );
     }
     for p in &diagram.ports {
@@ -98,11 +101,11 @@ fn diagram_extents(diagram: &RoutedDiagram) -> (i32, i32, i32, i32) {
     for v in &diagram.vias {
         see(v.x, v.y);
     }
-    (min_x, min_y, max_x, max_y)
+    Ok((min_x, min_y, max_x, max_y))
 }
 
 fn normalize_diagram_origin(diagram: &mut RoutedDiagram) -> Result<(), RouteError> {
-    let (min_x, min_y, _, _) = diagram_extents(diagram);
+    let (min_x, min_y, _, _) = diagram_extents(diagram)?;
     let dx = if min_x < 0 {
         min_x.checked_neg().ok_or(RouteError::InvalidGraph)?
     } else {
@@ -114,9 +117,9 @@ fn normalize_diagram_origin(diagram: &mut RoutedDiagram) -> Result<(), RouteErro
         0
     };
     if dx != 0 || dy != 0 {
-        translate_diagram(diagram, dx, dy);
+        translate_diagram(diagram, dx, dy)?;
     }
-    let (_, _, max_x, max_y) = diagram_extents(diagram);
+    let (_, _, max_x, max_y) = diagram_extents(diagram)?;
     diagram.bounds_w = checked_add_i32(max_x, 2)?;
     diagram.bounds_h = checked_add_i32(max_y, 2)?;
     Ok(())
@@ -198,7 +201,9 @@ fn planned_paths_block_ports(
             if i == j {
                 continue;
             }
-            let esc = escape_point(other);
+            let Some(esc) = escape_point_lane(other, 1) else {
+                return true;
+            };
             for w in path.windows(2) {
                 if point_on_ortho_segment(other.x, other.y, w[0].0, w[0].1, w[1].0, w[1].1)
                     || point_on_ortho_segment(esc.0, esc.1, w[0].0, w[0].1, w[1].0, w[1].1)
@@ -210,7 +215,9 @@ fn planned_paths_block_ports(
     }
     if spine.len() >= 2 {
         for other in ports {
-            let esc = escape_point(other);
+            let Some(esc) = escape_point_lane(other, 1) else {
+                return true;
+            };
             if point_on_ortho_segment(
                 other.x, other.y, spine[0].0, spine[0].1, spine[1].0, spine[1].1,
             ) || point_on_ortho_segment(
@@ -292,9 +299,10 @@ fn port_keepouts(ports: &[PlacedPort], nets: &[crate::NetSpec]) -> Vec<(i32, i32
     for p in ports {
         let net_id = owner.get(&p.id).copied().unwrap_or(u32::MAX);
         keepouts.push((p.x, p.y, net_id));
-        let esc = escape_point(p);
-        if esc != (p.x, p.y) {
-            keepouts.push((esc.0, esc.1, net_id));
+        if let Some(esc) = escape_point_lane(p, 1) {
+            if esc != (p.x, p.y) {
+                keepouts.push((esc.0, esc.1, net_id));
+            }
         }
     }
     keepouts
@@ -454,7 +462,9 @@ fn connect_escape_to_trunk(
         let mut step = 1i32;
         loop {
             for dir in [1i32, -1] {
-                let cx = sx + dir * step;
+                let Some(cx) = sx.checked_add(dir * step) else {
+                    continue;
+                };
                 if try_col(cx, v_layer)
                     && !row_hits_node(nodes, sy, sx, cx)
                     && free_h(buf.used_h, sy, h_layer, sx, cx, net_id)
@@ -468,7 +478,7 @@ fn connect_escape_to_trunk(
             if found {
                 break;
             }
-            step += 1;
+            step = step.checked_add(1).ok_or(RouteError::RoutingFailed)?;
             if step > 4096 {
                 return Err(RouteError::RoutingFailed);
             }
@@ -525,8 +535,12 @@ fn segment_on_node_boundary(nodes: &[PlacedNode], x0: i32, y0: i32, x1: i32, y1:
     nodes.iter().any(|n| {
         let nx0 = n.x;
         let ny0 = n.y;
-        let nx1 = n.x.saturating_add(n.w as i32);
-        let ny1 = n.y.saturating_add(n.h as i32);
+        let Some(nx1) = n.x.checked_add(n.w as i32) else {
+            return false;
+        };
+        let Some(ny1) = n.y.checked_add(n.h as i32) else {
+            return false;
+        };
         if x0 == x1 && (x0 == nx0 || x0 == nx1) {
             let (lo, hi) = (y0.min(y1), y0.max(y1));
             lo < ny1 && hi > ny0
@@ -600,7 +614,9 @@ fn emit_path(buf: &mut RouteBuf<'_>, pts: &[(i32, i32)], net_id: u32, flags: u8)
 
 fn stub_legal(buf: &RouteBuf<'_>, nodes: &[PlacedNode], p: &PlacedPort, net_id: u32) -> bool {
     let start = (p.x, p.y);
-    let esc = escape_point(p);
+    let Some(esc) = escape_point_lane(p, 1) else {
+        return false;
+    };
     if start == esc {
         return true;
     }
@@ -675,7 +691,9 @@ fn try_vertical_spine(
             return false;
         }
         let start = (p.x, p.y);
-        let esc = escape_point(p);
+        let Some(esc) = escape_point_lane(p, 1) else {
+            return false;
+        };
         let Some(path) = connect_to_vspine(buf, nodes, esc, spine_x, net_id, y_lo, y_hi) else {
             return false;
         };
@@ -737,7 +755,9 @@ fn try_horizontal_spine(
             return false;
         }
         let start = (p.x, p.y);
-        let esc = escape_point(p);
+        let Some(esc) = escape_point_lane(p, 1) else {
+            return false;
+        };
         let Some(path) = connect_to_hspine(buf, nodes, esc, spine_y, net_id, x_lo, x_hi) else {
             return false;
         };
@@ -788,42 +808,62 @@ fn route_single_layer_net(
     track_i: usize,
 ) -> Result<(), RouteError> {
     let min_left = nodes.iter().map(|n| n.x).min().unwrap_or(0);
-    let max_right = nodes
-        .iter()
-        .map(|n| n.x.saturating_add(n.w as i32))
-        .max()
-        .unwrap_or(0);
+    let mut max_right = 0i32;
+    for n in nodes {
+        max_right = max_right.max(
+            n.x.checked_add(n.w as i32)
+                .ok_or(RouteError::InvalidGraph)?,
+        );
+    }
     let min_top = nodes.iter().map(|n| n.y).min().unwrap_or(0);
-    let max_bottom = nodes
-        .iter()
-        .map(|n| n.y.saturating_add(n.h as i32))
-        .max()
-        .unwrap_or(0);
+    let mut max_bottom = 0i32;
+    for n in nodes {
+        max_bottom = max_bottom.max(
+            n.y.checked_add(n.h as i32)
+                .ok_or(RouteError::InvalidGraph)?,
+        );
+    }
     let prefer_h = ports
         .iter()
         .all(|p| matches!(p.side, Side::North | Side::South));
+    let track = i32::try_from(track_i).map_err(|_| RouteError::RoutingFailed)?;
 
-    for extra in 0..32 {
+    for extra in 0..32i32 {
+        let pad = extra.checked_mul(2).ok_or(RouteError::RoutingFailed)?;
+        let track_pad = track.checked_mul(2).ok_or(RouteError::RoutingFailed)?;
         let right = max_right
-            .saturating_add(2)
-            .saturating_add((track_i as i32).saturating_mul(2))
-            .saturating_add(extra * 2);
+            .checked_add(2)
+            .and_then(|v| v.checked_add(track_pad))
+            .and_then(|v| v.checked_add(pad))
+            .ok_or(RouteError::RoutingFailed)?;
         let left = min_left
-            .saturating_sub(2)
-            .saturating_sub((track_i as i32).saturating_mul(2))
-            .saturating_sub(extra * 2);
+            .checked_sub(2)
+            .and_then(|v| v.checked_sub(track_pad))
+            .and_then(|v| v.checked_sub(pad))
+            .ok_or(RouteError::RoutingFailed)?;
         let top = min_top
-            .saturating_sub(2)
-            .saturating_sub((track_i as i32).saturating_mul(2))
-            .saturating_sub(extra * 2);
+            .checked_sub(2)
+            .and_then(|v| v.checked_sub(track_pad))
+            .and_then(|v| v.checked_sub(pad))
+            .ok_or(RouteError::RoutingFailed)?;
         let bottom = max_bottom
-            .saturating_add(2)
-            .saturating_add((track_i as i32).saturating_mul(2))
-            .saturating_add(extra * 2);
-        let y_lo = min_top.saturating_sub(8 + extra * 2);
-        let y_hi = max_bottom.saturating_add(8 + extra * 2);
-        let x_lo = min_left.saturating_sub(8 + extra * 2);
-        let x_hi = max_right.saturating_add(8 + extra * 2);
+            .checked_add(2)
+            .and_then(|v| v.checked_add(track_pad))
+            .and_then(|v| v.checked_add(pad))
+            .ok_or(RouteError::RoutingFailed)?;
+        let detour = 8i32.checked_add(pad).ok_or(RouteError::RoutingFailed)?;
+        let y_lo = min_top
+            .checked_sub(detour)
+            .ok_or(RouteError::RoutingFailed)?;
+        let y_hi = max_bottom
+            .checked_add(detour)
+            .ok_or(RouteError::RoutingFailed)?;
+        let x_lo = min_left
+            .checked_sub(detour)
+            .ok_or(RouteError::RoutingFailed)?;
+        let x_hi = max_right
+            .checked_add(detour)
+            .ok_or(RouteError::RoutingFailed)?;
 
         let v_spines = if ports.iter().all(|p| p.side == Side::West) {
             [left, right]
@@ -1000,7 +1040,7 @@ pub fn layout_and_route(
             } else if opts.mode == RouteMode::CdtSleeve {
                 let sleeve_flags = u8::from(net.kind == 1) | 2;
                 let p0 = stub_ports[0];
-                let e0 = escape_point(&p0);
+                let e0 = require_escape(&p0)?;
                 let stub0 = if p0.y == e0.1 { base_layer } else { vert_layer };
                 push_seg(
                     &mut buf,
@@ -1016,7 +1056,7 @@ pub fn layout_and_route(
                     push_via(&mut buf, e0.0, e0.1, net.id, stub0, base_layer);
                 }
                 for p1 in stub_ports.iter().skip(1) {
-                    let e1 = escape_point(p1);
+                    let e1 = require_escape(p1)?;
                     let stub1 = if p1.y == e1.1 { base_layer } else { vert_layer };
                     push_seg(
                         &mut buf,
@@ -1043,14 +1083,16 @@ pub fn layout_and_route(
                 let trunk_y = if opts.mode == RouteMode::ChannelGrid {
                     // ChannelGrid trunks sit in the gap above the layout, not on BusRail rails.
                     let min_top = nodes.iter().map(|n| n.y).min().unwrap_or(0);
+                    let track = i32::try_from(track_i).map_err(|_| RouteError::InvalidGraph)?;
                     min_top
                         .checked_sub(3)
-                        .and_then(|v| v.checked_sub((track_i as i32).checked_mul(2)?))
+                        .and_then(|v| v.checked_sub(track.checked_mul(2)?))
                         .ok_or(RouteError::InvalidGraph)?
                 } else {
+                    let track = i32::try_from(track_i).map_err(|_| RouteError::InvalidGraph)?;
                     base_h
                         .checked_add(2)
-                        .and_then(|v| v.checked_add((track_i as i32).checked_mul(2)?))
+                        .and_then(|v| v.checked_add(track.checked_mul(2)?))
                         .ok_or(RouteError::InvalidGraph)?
                 };
                 *buf.max_y = (*buf.max_y).max(trunk_y);
@@ -1058,7 +1100,7 @@ pub fn layout_and_route(
                 let mut min_tx = i32::MAX;
                 let mut max_tx = i32::MIN;
                 for p in &stub_ports {
-                    let esc = escape_point(p);
+                    let esc = require_escape(p)?;
                     let stub_layer = if p.y == esc.1 { base_layer } else { vert_layer };
                     push_seg(&mut buf, p.x, p.y, esc.0, esc.1, net.id, stub_layer, is_bus);
                     let chosen = match connect_escape_to_trunk(

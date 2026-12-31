@@ -1,7 +1,8 @@
 //! CLI `verify` must reject a same-layer crossing after segment reassignment.
 
 use sub_orthoroute_core::{
-    crc32c, encode_sor1, PlacedNode, PlacedPort, RouteMode, RoutedDiagram, RoutedNet, Side,
+    crc32c, encode_sor1, layout_and_route, verify_connectivity, NetSpec, NodeSpec, PlacedNode,
+    PlacedPort, PortGraph, PortSpec, RouteMode, RouteOptions, RoutedDiagram, RoutedNet, Side,
     TilePyramid, WireSegment,
 };
 
@@ -290,4 +291,124 @@ fn cli_verify_rejects_empty_net_unknown_via() {
         .unwrap();
     let _ = std::fs::remove_file(&path);
     assert_eq!(output.status.code(), Some(1), "{output:?}");
+}
+
+fn east_pair_graph(node_a: u32, node_b: u32, port_a: u32, port_b: u32, net_id: u32) -> PortGraph {
+    PortGraph {
+        nodes: vec![
+            NodeSpec {
+                id: node_a,
+                parent_id: u32::MAX,
+                width: 8,
+                height: 6,
+                kind: 0,
+                depth_priority: 1,
+            },
+            NodeSpec {
+                id: node_b,
+                parent_id: u32::MAX,
+                width: 8,
+                height: 6,
+                kind: 0,
+                depth_priority: 1,
+            },
+        ],
+        ports: vec![
+            PortSpec {
+                id: port_a,
+                node_id: node_a,
+                side: Side::East,
+                offset: 1,
+                group_id: 1,
+                fixed_order: true,
+            },
+            PortSpec {
+                id: port_b,
+                node_id: node_b,
+                side: Side::East,
+                offset: 1,
+                group_id: 1,
+                fixed_order: true,
+            },
+        ],
+        nets: vec![NetSpec {
+            id: net_id,
+            port_ids: vec![port_a, port_b],
+            kind: 0,
+            preferred_layer: 0,
+        }],
+    }
+}
+
+fn stolen_owned_segment_bytes() -> Vec<u8> {
+    let opts = RouteOptions {
+        layer_count: 1,
+        mode: RouteMode::BusRail,
+        ..RouteOptions::default()
+    };
+    let g0 = east_pair_graph(0, 1, 1, 2, 0);
+    let g1 = east_pair_graph(2, 3, 3, 4, 1);
+    let d0 = layout_and_route(&g0, &opts).expect("first East-pair net must route");
+    let mut d1 = layout_and_route(&g1, &opts).expect("second East-pair net must route");
+    assert_eq!(d0.nets[0].seg_count, 5);
+    assert_eq!(d1.nets[0].seg_count, 5);
+    assert!(verify_connectivity(&g0, &d0).certified);
+    assert!(verify_connectivity(&g1, &d1).certified);
+    for n in &mut d1.nodes {
+        n.x += 40;
+    }
+    for p in &mut d1.ports {
+        p.x += 40;
+    }
+    for s in &mut d1.segments {
+        s.x0 += 40;
+        s.x1 += 40;
+    }
+    let mut stolen = d0;
+    let seg_start = stolen.segments.len() as u32;
+    stolen.nodes.extend(d1.nodes);
+    stolen.ports.extend(d1.ports);
+    stolen.segments.extend(d1.segments);
+    stolen.vias.extend(d1.vias);
+    let mut net1 = d1.nets[0].clone();
+    net1.seg_start = seg_start;
+    stolen.nets.push(net1);
+    stolen.bounds_w = stolen.bounds_w.max(d1.bounds_w.saturating_add(40));
+    let start1 = stolen.nets[1].seg_start as usize;
+    let mut segs = stolen.segments[0..5].to_vec();
+    let mut moved = stolen.segments[start1];
+    moved.net_id = stolen.nets[0].net_id;
+    segs.push(moved);
+    segs.extend_from_slice(&stolen.segments[start1 + 1..start1 + 5]);
+    stolen.segments = segs;
+    stolen.nets[0].seg_start = 0;
+    stolen.nets[0].seg_count = 6;
+    stolen.nets[1].seg_start = 6;
+    stolen.nets[1].seg_count = 4;
+    encode_sor1(&stolen).expect("reassigned 6/4 coverage must encode")
+}
+
+#[test]
+fn cli_verify_rejects_reassigned_owned_segment() {
+    let bytes = stolen_owned_segment_bytes();
+    let path = std::env::temp_dir().join(format!(
+        "sub-orthoroute-stolen-owned-{}.sor1",
+        std::process::id()
+    ));
+    std::fs::write(&path, &bytes).unwrap();
+    let output = std::process::Command::new(cli_bin())
+        .args(["verify", path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("\"certified\":false"),
+        "CLI verify output: {stdout}"
+    );
+    assert!(
+        stdout.contains("\"missing_links\":"),
+        "CLI verify output: {stdout}"
+    );
 }

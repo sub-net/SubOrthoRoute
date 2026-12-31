@@ -602,6 +602,165 @@ pub fn reconstruct_graph(diagram: &RoutedDiagram) -> PortGraph {
     PortGraph { nodes, ports, nets }
 }
 
+fn own_point_id(points: &mut Vec<(i32, i32, u8)>, pt: (i32, i32, u8)) -> usize {
+    if let Some(id) = points.iter().position(|&p| p == pt) {
+        id
+    } else {
+        let id = points.len();
+        points.push(pt);
+        id
+    }
+}
+
+fn own_find_point(points: &[(i32, i32, u8)], pt: (i32, i32, u8)) -> Option<usize> {
+    points.iter().position(|&p| p == pt)
+}
+
+struct OwnScratch {
+    points: Vec<(i32, i32, u8)>,
+    pairs: Vec<(usize, usize)>,
+    segs: Vec<usize>,
+    vias: Vec<usize>,
+}
+
+/// Connectivity of one net using only segments and vias that declare `net_id`.
+fn own_net_missing(
+    diagram: &RoutedDiagram,
+    net_id: u32,
+    port_ids: &[u32],
+    port_xy: &BTreeMap<u32, (i32, i32)>,
+    segs_by_net: &BTreeMap<u32, Vec<usize>>,
+    vias_by_net: &BTreeMap<u32, Vec<usize>>,
+    scratch: &mut OwnScratch,
+) -> usize {
+    scratch.segs.clear();
+    scratch.vias.clear();
+    if let Some(list) = segs_by_net.get(&net_id) {
+        scratch.segs.extend_from_slice(list);
+    }
+    if let Some(list) = vias_by_net.get(&net_id) {
+        scratch.vias.extend_from_slice(list);
+    }
+    scratch.points.clear();
+    scratch.pairs.clear();
+    let mut points = core::mem::take(&mut scratch.points);
+    let mut pairs_to_union = core::mem::take(&mut scratch.pairs);
+    let seg_idx = scratch.segs.as_slice();
+    let via_idx = scratch.vias.as_slice();
+    for &i in seg_idx {
+        let s = &diagram.segments[i];
+        if s.net_id != net_id {
+            continue;
+        }
+        let a = own_point_id(&mut points, (s.x0, s.y0, s.layer));
+        let b = own_point_id(&mut points, (s.x1, s.y1, s.layer));
+        pairs_to_union.push((a, b));
+    }
+    for &i in via_idx {
+        let v = &diagram.vias[i];
+        if v.net_id != net_id {
+            continue;
+        }
+        let a = own_point_id(&mut points, (v.x, v.y, v.from_layer));
+        let b = own_point_id(&mut points, (v.x, v.y, v.to_layer));
+        pairs_to_union.push((a, b));
+    }
+
+    let mut uf = UnionFind::new(points.len());
+    for &(a, b) in &pairs_to_union {
+        uf.union(a, b);
+    }
+    if own_port_missing(diagram.layer_count, port_ids, port_xy, &points, &mut uf) == 0 {
+        scratch.points = points;
+        scratch.pairs = pairs_to_union;
+        return 0;
+    }
+
+    let endpoint_count = points.len();
+    for i in 0..endpoint_count {
+        let (px, py, pl) = points[i];
+        for &si in seg_idx {
+            let s = &diagram.segments[si];
+            if s.net_id != net_id || s.layer != pl {
+                continue;
+            }
+            if s.y0 == s.y1 {
+                let (x0, x1) = (s.x0.min(s.x1), s.x0.max(s.x1));
+                if py == s.y0 && px >= x0 && px <= x1 {
+                    if let Some(seg_pt) = own_find_point(&points, (s.x0, s.y0, s.layer)) {
+                        pairs_to_union.push((seg_pt, i));
+                    }
+                }
+            } else if s.x0 == s.x1 {
+                let (y0, y1) = (s.y0.min(s.y1), s.y0.max(s.y1));
+                if px == s.x0 && py >= y0 && py <= y1 {
+                    if let Some(seg_pt) = own_find_point(&points, (s.x0, s.y0, s.layer)) {
+                        pairs_to_union.push((seg_pt, i));
+                    }
+                }
+            }
+        }
+    }
+
+    for &hi in seg_idx {
+        let h = &diagram.segments[hi];
+        if h.net_id != net_id || h.y0 != h.y1 || h.x0 == h.x1 {
+            continue;
+        }
+        let (hx0, hx1) = (h.x0.min(h.x1), h.x0.max(h.x1));
+        for &vi in seg_idx {
+            let v = &diagram.segments[vi];
+            if v.net_id != net_id || v.layer != h.layer || v.x0 != v.x1 || v.y0 == v.y1 {
+                continue;
+            }
+            let (vy0, vy1) = (v.y0.min(v.y1), v.y0.max(v.y1));
+            if v.x0 >= hx0 && v.x0 <= hx1 && h.y0 >= vy0 && h.y0 <= vy1 {
+                let a = own_point_id(&mut points, (v.x0, h.y0, h.layer));
+                if let Some(b) = own_find_point(&points, (h.x0, h.y0, h.layer)) {
+                    pairs_to_union.push((a, b));
+                }
+                if let Some(c) = own_find_point(&points, (v.x0, v.y0, v.layer)) {
+                    pairs_to_union.push((a, c));
+                }
+            }
+        }
+    }
+
+    let mut uf = UnionFind::new(points.len());
+    for (a, b) in pairs_to_union.iter().copied() {
+        uf.union(a, b);
+    }
+    let missing = own_port_missing(diagram.layer_count, port_ids, port_xy, &points, &mut uf);
+    scratch.points = points;
+    scratch.pairs = pairs_to_union;
+    missing
+}
+
+fn own_port_missing(
+    layer_count: u8,
+    port_ids: &[u32],
+    port_xy: &BTreeMap<u32, (i32, i32)>,
+    points: &[(i32, i32, u8)],
+    uf: &mut UnionFind,
+) -> usize {
+    let mut own_roots: BTreeSet<usize> = BTreeSet::new();
+    let mut own_unwired = 0usize;
+    for &pid in port_ids {
+        let Some(&(px, py)) = port_xy.get(&pid) else {
+            own_unwired += 1;
+            continue;
+        };
+        let found = (0..layer_count)
+            .find_map(|l| own_find_point(points, (px, py, l)).map(|id| uf.find(id)));
+        if let Some(root) = found {
+            own_roots.insert(root);
+        } else {
+            own_unwired += 1;
+        }
+    }
+    (own_roots.len() + own_unwired).saturating_sub(1)
+}
+
 /// Verify a decoded diagram against serialized expected net memberships.
 pub fn verify_routed_diagram(diagram: &RoutedDiagram) -> CertificateReport {
     let graph = reconstruct_graph(diagram);
@@ -748,6 +907,21 @@ pub fn verify_connectivity(graph: &PortGraph, diagram: &RoutedDiagram) -> Certif
         }
     }
 
+    let mut segs_by_net: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+    for (i, s) in diagram.segments.iter().enumerate() {
+        segs_by_net.entry(s.net_id).or_default().push(i);
+    }
+    let mut vias_by_net: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+    for (i, v) in diagram.vias.iter().enumerate() {
+        vias_by_net.entry(v.net_id).or_default().push(i);
+    }
+    let mut own_scratch = OwnScratch {
+        points: Vec::new(),
+        pairs: Vec::new(),
+        segs: Vec::new(),
+        vias: Vec::new(),
+    };
+
     let mut missing_links = bad_nets;
     let mut unintended_shorts = 0usize;
     let mut root_owner: BTreeMap<usize, u32> = BTreeMap::new();
@@ -764,7 +938,17 @@ pub fn verify_connectivity(graph: &PortGraph, diagram: &RoutedDiagram) -> Certif
                 missing_ports += 1;
             }
         }
-        missing_links += (net_roots_seen.len() + missing_ports).saturating_sub(1);
+        let global_missing = (net_roots_seen.len() + missing_ports).saturating_sub(1);
+        let own_missing = own_net_missing(
+            diagram,
+            net.id,
+            &net.port_ids,
+            &port_xy,
+            &segs_by_net,
+            &vias_by_net,
+            &mut own_scratch,
+        );
+        missing_links += global_missing.max(own_missing);
         for r in net_roots_seen {
             if let Some(&prev_net) = root_owner.get(&r) {
                 if prev_net != net.id {

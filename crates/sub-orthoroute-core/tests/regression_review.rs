@@ -2786,3 +2786,215 @@ fn shrunk_isolated_node_keeps_hierarchy_exemptions() {
     let decoded = decode_sor1(&bytes).expect("shrunk isolated node must decode");
     assert_shrunk_isolated_keeps_hierarchy(&verify_connectivity(&g, &decoded));
 }
+
+fn wide_east_overflow_graph() -> PortGraph {
+    let mut ports = Vec::new();
+    let mut nets = Vec::new();
+    for i in 0..8u32 {
+        ports.push(PortSpec {
+            id: i + 1,
+            node_id: 0,
+            side: Side::East,
+            offset: i + 1,
+            group_id: 1,
+            fixed_order: true,
+        });
+        ports.push(PortSpec {
+            id: i + 9,
+            node_id: 1,
+            side: Side::East,
+            offset: i + 1,
+            group_id: 1,
+            fixed_order: true,
+        });
+        nets.push(NetSpec {
+            id: i,
+            port_ids: vec![i + 1, i + 9],
+            kind: 0,
+            preferred_layer: 0,
+        });
+    }
+    PortGraph {
+        nodes: vec![
+            NodeSpec {
+                id: 0,
+                parent_id: u32::MAX,
+                width: 2_147_483_635,
+                height: 16,
+                kind: 0,
+                depth_priority: 1,
+            },
+            NodeSpec {
+                id: 1,
+                parent_id: u32::MAX,
+                width: 2_147_483_635,
+                height: 16,
+                kind: 0,
+                depth_priority: 1,
+            },
+        ],
+        ports,
+        nets,
+    }
+}
+
+#[test]
+fn wide_east_parallel_nets_do_not_panic_on_column_search() {
+    let g = wide_east_overflow_graph();
+    let opts = RouteOptions {
+        layer_count: 2,
+        ..RouteOptions::default()
+    };
+    let result = std::panic::catch_unwind(|| layout_and_route(&g, &opts));
+    let routed = result.expect("wide East parallel nets panicked");
+    if let Ok(d) = routed {
+        let cert = verify_connectivity(&g, &d);
+        let _ = cert.certified;
+    }
+}
+
+fn east_pair_graph(node_a: u32, node_b: u32, port_a: u32, port_b: u32, net_id: u32) -> PortGraph {
+    PortGraph {
+        nodes: vec![
+            NodeSpec {
+                id: node_a,
+                parent_id: u32::MAX,
+                width: 8,
+                height: 6,
+                kind: 0,
+                depth_priority: 1,
+            },
+            NodeSpec {
+                id: node_b,
+                parent_id: u32::MAX,
+                width: 8,
+                height: 6,
+                kind: 0,
+                depth_priority: 1,
+            },
+        ],
+        ports: vec![
+            PortSpec {
+                id: port_a,
+                node_id: node_a,
+                side: Side::East,
+                offset: 1,
+                group_id: 1,
+                fixed_order: true,
+            },
+            PortSpec {
+                id: port_b,
+                node_id: node_b,
+                side: Side::East,
+                offset: 1,
+                group_id: 1,
+                fixed_order: true,
+            },
+        ],
+        nets: vec![NetSpec {
+            id: net_id,
+            port_ids: vec![port_a, port_b],
+            kind: 0,
+            preferred_layer: 0,
+        }],
+    }
+}
+
+fn shift_diagram(diagram: &mut RoutedDiagram, dx: i32) {
+    for n in &mut diagram.nodes {
+        n.x += dx;
+    }
+    for p in &mut diagram.ports {
+        p.x += dx;
+    }
+    for s in &mut diagram.segments {
+        s.x0 += dx;
+        s.x1 += dx;
+    }
+    for v in &mut diagram.vias {
+        v.x += dx;
+    }
+}
+
+fn two_certified_five_segment_nets() -> (PortGraph, RoutedDiagram) {
+    let opts = RouteOptions {
+        layer_count: 1,
+        mode: RouteMode::BusRail,
+        ..RouteOptions::default()
+    };
+    let g0 = east_pair_graph(0, 1, 1, 2, 0);
+    let g1 = east_pair_graph(2, 3, 3, 4, 1);
+    let d0 = layout_and_route(&g0, &opts).expect("first East-pair net must route");
+    let mut d1 = layout_and_route(&g1, &opts).expect("second East-pair net must route");
+    assert_eq!(d0.nets[0].seg_count, 5, "{:?}", d0.nets);
+    assert_eq!(d1.nets[0].seg_count, 5, "{:?}", d1.nets);
+    assert!(verify_connectivity(&g0, &d0).certified);
+    assert!(verify_connectivity(&g1, &d1).certified);
+    shift_diagram(&mut d1, 40);
+
+    let mut g = g0;
+    g.nodes.extend(g1.nodes);
+    g.ports.extend(g1.ports);
+    g.nets.extend(g1.nets);
+
+    let mut d = d0;
+    let seg_start = d.segments.len() as u32;
+    d.nodes.extend(d1.nodes);
+    d.ports.extend(d1.ports);
+    d.segments.extend(d1.segments);
+    d.vias.extend(d1.vias);
+    d.cells.extend(d1.cells);
+    let mut net1 = d1.nets[0].clone();
+    net1.seg_start = seg_start;
+    d.nets.push(net1);
+    d.bounds_w = d.bounds_w.max(d1.bounds_w.saturating_add(40));
+    d.bounds_h = d.bounds_h.max(d1.bounds_h);
+    let cert = verify_connectivity(&g, &d);
+    assert!(cert.certified, "{cert:?}");
+    (g, d)
+}
+
+fn reassign_second_net_first_segment(diagram: &RoutedDiagram) -> RoutedDiagram {
+    let mut stolen = diagram.clone();
+    let i0 = stolen
+        .nets
+        .iter()
+        .position(|n| n.net_id == 0)
+        .expect("net 0");
+    let i1 = stolen
+        .nets
+        .iter()
+        .position(|n| n.net_id == 1)
+        .expect("net 1");
+    let start0 = stolen.nets[i0].seg_start as usize;
+    let start1 = stolen.nets[i1].seg_start as usize;
+    let mut segs = stolen.segments[start0..start0 + 5].to_vec();
+    let mut moved = stolen.segments[start1];
+    moved.net_id = stolen.nets[i0].net_id;
+    segs.push(moved);
+    segs.extend_from_slice(&stolen.segments[start1 + 1..start1 + 5]);
+    stolen.segments = segs;
+    stolen.nets[i0].seg_start = 0;
+    stolen.nets[i0].seg_count = 6;
+    stolen.nets[i1].seg_start = 6;
+    stolen.nets[i1].seg_count = 4;
+    stolen
+}
+
+fn assert_reassigned_own_geometry_fails(cert: &sub_orthoroute_core::CertificateReport) {
+    assert!(!cert.certified, "{cert:?}");
+    assert!(cert.missing_links > 0, "{cert:?}");
+}
+
+#[test]
+fn reassigned_owned_segment_fails_certificate() {
+    let (g, clean) = two_certified_five_segment_nets();
+    let stolen = reassign_second_net_first_segment(&clean);
+    assert_reassigned_own_geometry_fails(&verify_connectivity(&g, &stolen));
+    assert_reassigned_own_geometry_fails(&verify_routed_diagram(&stolen));
+
+    let bytes = encode_sor1(&stolen).expect("reassigned 6/4 coverage must encode");
+    let decoded = decode_sor1(&bytes).expect("reassigned SOR1 must decode");
+    assert_reassigned_own_geometry_fails(&verify_connectivity(&g, &decoded));
+    assert_reassigned_own_geometry_fails(&verify_routed_diagram(&decoded));
+}

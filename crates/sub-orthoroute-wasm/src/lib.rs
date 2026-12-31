@@ -200,6 +200,49 @@ fn as_u8(v: &Json) -> Option<u8> {
     as_u32(v).and_then(|n| u8::try_from(n).ok())
 }
 
+fn as_u16(v: &Json) -> Option<u16> {
+    as_u32(v).and_then(|n| u16::try_from(n).ok())
+}
+
+fn as_finite_f32(v: &Json) -> Option<f32> {
+    match v {
+        Json::Num(n) if n.is_finite() => {
+            let f = *n as f32;
+            f.is_finite().then_some(f)
+        }
+        _ => None,
+    }
+}
+
+fn opt_u32(obj: &Json, key: &'static str, default: u32) -> Result<u32, &'static str> {
+    match obj_get(obj, key) {
+        None => Ok(default),
+        Some(v) => as_u32(v).ok_or(key),
+    }
+}
+
+fn opt_u16(obj: &Json, key: &'static str, default: u16) -> Result<u16, &'static str> {
+    match obj_get(obj, key) {
+        None => Ok(default),
+        Some(v) => as_u16(v).ok_or(key),
+    }
+}
+
+fn opt_u8(obj: &Json, key: &'static str, default: u8) -> Result<u8, &'static str> {
+    match obj_get(obj, key) {
+        None => Ok(default),
+        Some(v) => as_u8(v).ok_or(key),
+    }
+}
+
+fn opt_bool(obj: &Json, key: &'static str, default: bool) -> Result<bool, &'static str> {
+    match obj_get(obj, key) {
+        None => Ok(default),
+        Some(Json::Bool(b)) => Ok(*b),
+        Some(_) => Err(key),
+    }
+}
+
 fn parse_side(v: &Json) -> Result<Side, &'static str> {
     if let Some(n) = as_u8(v) {
         return Side::from_u8(n).map_err(|_| "bad side");
@@ -233,11 +276,11 @@ fn parse_graph(json: &Json) -> Result<PortGraph, &'static str> {
     for n in nodes_a {
         nodes.push(NodeSpec {
             id: obj_get(n, "id").and_then(as_u32).ok_or("node id")?,
-            parent_id: obj_get(n, "parent_id").and_then(as_u32).unwrap_or(u32::MAX),
+            parent_id: opt_u32(n, "parent_id", u32::MAX)?,
             width: obj_get(n, "width").and_then(as_u32).ok_or("node width")?,
             height: obj_get(n, "height").and_then(as_u32).ok_or("node height")?,
-            kind: obj_get(n, "kind").and_then(as_u32).unwrap_or(0) as u16,
-            depth_priority: obj_get(n, "depth_priority").and_then(as_u32).unwrap_or(1),
+            kind: opt_u16(n, "kind", 0)?,
+            depth_priority: opt_u32(n, "depth_priority", 1)?,
         });
     }
     let mut ports = Vec::new();
@@ -246,9 +289,9 @@ fn parse_graph(json: &Json) -> Result<PortGraph, &'static str> {
             id: obj_get(p, "id").and_then(as_u32).ok_or("port id")?,
             node_id: obj_get(p, "node_id").and_then(as_u32).ok_or("port node")?,
             side: parse_side(obj_get(p, "side").ok_or("port side")?)?,
-            offset: obj_get(p, "offset").and_then(as_u32).unwrap_or(1),
-            group_id: obj_get(p, "group_id").and_then(as_u32).unwrap_or(0),
-            fixed_order: matches!(obj_get(p, "fixed_order"), Some(Json::Bool(true))),
+            offset: opt_u32(p, "offset", 1)?,
+            group_id: opt_u32(p, "group_id", 0)?,
+            fixed_order: opt_bool(p, "fixed_order", false)?,
         });
     }
     let mut nets = Vec::new();
@@ -263,8 +306,8 @@ fn parse_graph(json: &Json) -> Result<PortGraph, &'static str> {
         nets.push(NetSpec {
             id: obj_get(n, "id").and_then(as_u32).ok_or("net id")?,
             port_ids,
-            kind: obj_get(n, "kind").and_then(as_u8).unwrap_or(0),
-            preferred_layer: obj_get(n, "preferred_layer").and_then(as_u8).unwrap_or(0),
+            kind: opt_u8(n, "kind", 0)?,
+            preferred_layer: opt_u8(n, "preferred_layer", 0)?,
         });
     }
     Ok(PortGraph { nodes, ports, nets })
@@ -279,8 +322,8 @@ fn parse_opts(json: &Json) -> Result<RouteOptions, &'static str> {
     if let Some(v) = obj_get(json, "layers").or_else(|| obj_get(json, "layer_count")) {
         opts.layer_count = as_u8(v).ok_or("layers")?;
     }
-    if let Some(Json::Num(n)) = obj_get(json, "target_aspect_ratio") {
-        opts.target_aspect_ratio = *n as f32;
+    if let Some(v) = obj_get(json, "target_aspect_ratio") {
+        opts.target_aspect_ratio = as_finite_f32(v).ok_or("target_aspect_ratio")?;
     }
     Ok(opts)
 }
@@ -410,5 +453,69 @@ mod tests {
         assert_eq!(g.nodes[0].id, 10);
         assert_eq!(g.ports[0].id, 100);
         assert_eq!(g.nets[0].port_ids, vec![100, 200]);
+        assert_eq!(g.nodes[0].parent_id, u32::MAX);
+        assert_eq!(g.nodes[0].kind, 0);
+        assert_eq!(g.nodes[0].depth_priority, 1);
+        assert_eq!(g.ports[0].offset, 1);
+        assert_eq!(g.ports[0].group_id, 0);
+        assert!(!g.ports[0].fixed_order);
+        assert_eq!(g.nets[0].kind, 0);
+        assert_eq!(g.nets[0].preferred_layer, 0);
+    }
+
+    fn two_node_graph_json(extra_node: &str) -> String {
+        format!(
+            r#"{{"nodes":[{{"id":10,"width":8,"height":6{extra_node}}},{{"id":20,"width":8,"height":6}}],
+                "ports":[{{"id":100,"node_id":10,"side":2}},{{"id":200,"node_id":20,"side":0}}],
+                "nets":[{{"id":7,"port_ids":[100,200]}}]}}"#
+        )
+    }
+
+    #[test]
+    fn rejects_out_of_range_parent_id_and_kind() {
+        assert!(graph_from_json(&two_node_graph_json(r#","parent_id":4294967296"#)).is_err());
+        assert!(graph_from_json(&two_node_graph_json(r#","kind":65537"#)).is_err());
+    }
+
+    #[test]
+    fn absent_optional_fields_use_defaults_and_certify() {
+        let g = graph_from_json(&two_node_graph_json("")).unwrap();
+        assert_eq!(g.nodes[0].parent_id, u32::MAX);
+        assert_eq!(g.nodes[0].kind, 0);
+        assert_eq!(g.nodes[0].depth_priority, 1);
+        let d = layout_and_route(&g, &RouteOptions::default()).unwrap();
+        let cert = verify_connectivity(&g, &d);
+        assert!(cert.certified, "{cert:?}");
+        let opts = parse_opts(&Parser::new("{}").parse().unwrap()).unwrap();
+        assert_eq!(opts.target_aspect_ratio, 0.0);
+    }
+
+    #[test]
+    fn rejects_invalid_optional_fields_when_present() {
+        assert!(graph_from_json(&two_node_graph_json(r#","depth_priority":4294967296"#)).is_err());
+        assert!(graph_from_json(
+            r#"{"nodes":[{"id":10,"width":8,"height":6},{"id":20,"width":8,"height":6}],
+                "ports":[{"id":100,"node_id":10,"side":2,"offset":4294967296},{"id":200,"node_id":20,"side":0}],
+                "nets":[{"id":7,"port_ids":[100,200]}]}"#
+        )
+        .is_err());
+        assert!(graph_from_json(
+            r#"{"nodes":[{"id":10,"width":8,"height":6},{"id":20,"width":8,"height":6}],
+                "ports":[{"id":100,"node_id":10,"side":2,"fixed_order":1},{"id":200,"node_id":20,"side":0}],
+                "nets":[{"id":7,"port_ids":[100,200]}]}"#
+        )
+        .is_err());
+        assert!(graph_from_json(
+            r#"{"nodes":[{"id":10,"width":8,"height":6},{"id":20,"width":8,"height":6}],
+                "ports":[{"id":100,"node_id":10,"side":2},{"id":200,"node_id":20,"side":0}],
+                "nets":[{"id":7,"port_ids":[100,200],"kind":256}]}"#
+        )
+        .is_err());
+        assert!(parse_opts(
+            &Parser::new(r#"{"target_aspect_ratio":"wide"}"#)
+                .parse()
+                .unwrap()
+        )
+        .is_err());
     }
 }
