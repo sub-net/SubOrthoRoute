@@ -1019,4 +1019,153 @@ mod tests {
             }
         }
     }
+
+    fn own_net_interior_port_bytes(layer: u8, split: bool) -> Vec<u8> {
+        let mut diagram = sub_orthoroute_core::RoutedDiagram {
+            flags: 0,
+            route_mode: RouteMode::BusRail,
+            layer_count: 2,
+            tile_size_m: 1.0,
+            target_aspect_ratio: 0.0,
+            bounds_w: 32,
+            bounds_h: 32,
+            crossing_count: 0,
+            nodes: vec![
+                PlacedNode {
+                    id: 0,
+                    parent_id: u32::MAX,
+                    x: 0,
+                    y: 0,
+                    w: 8,
+                    h: 6,
+                    kind: 0,
+                    rank_score: 0,
+                },
+                PlacedNode {
+                    id: 1,
+                    parent_id: u32::MAX,
+                    x: 20,
+                    y: 0,
+                    w: 8,
+                    h: 6,
+                    kind: 0,
+                    rank_score: 0,
+                },
+                PlacedNode {
+                    id: 3,
+                    parent_id: u32::MAX,
+                    x: 10,
+                    y: 22,
+                    w: 8,
+                    h: 6,
+                    kind: 0,
+                    rank_score: 0,
+                },
+            ],
+            ports: vec![
+                PlacedPort {
+                    id: 1,
+                    node_id: 0,
+                    group_id: 1,
+                    side: Side::South,
+                    flags: 1,
+                    offset: 4,
+                    x: 4,
+                    y: 6,
+                },
+                PlacedPort {
+                    id: 2,
+                    node_id: 1,
+                    group_id: 1,
+                    side: Side::South,
+                    flags: 1,
+                    offset: 4,
+                    x: 24,
+                    y: 6,
+                },
+                PlacedPort {
+                    id: 4,
+                    node_id: 3,
+                    group_id: 2,
+                    side: Side::North,
+                    flags: 1,
+                    offset: 4,
+                    x: 14,
+                    y: 22,
+                },
+            ],
+            nets: vec![RoutedNet {
+                net_id: 0,
+                kind: 0,
+                layer,
+                seg_start: 0,
+                seg_count: if split { 4 } else { 3 },
+                port_ids: vec![1, 2, 4],
+            }],
+            segments: vec![
+                WireSegment {
+                    x0: 4,
+                    y0: 6,
+                    x1: 4,
+                    y1: 22,
+                    net_id: 0,
+                    layer,
+                    flags: 0,
+                },
+                WireSegment {
+                    x0: 4,
+                    y0: 22,
+                    x1: if split { 14 } else { 24 },
+                    y1: 22,
+                    net_id: 0,
+                    layer,
+                    flags: 0,
+                },
+                WireSegment {
+                    x0: 24,
+                    y0: 22,
+                    x1: 24,
+                    y1: 6,
+                    net_id: 0,
+                    layer,
+                    flags: 0,
+                },
+            ],
+            vias: Vec::new(),
+            cells: Vec::new(),
+            pyramid: TilePyramid {
+                max_zoom: 0,
+                tiles: Vec::new(),
+            },
+        };
+        if split {
+            diagram.segments.insert(
+                2,
+                WireSegment {
+                    x0: 14,
+                    y0: 22,
+                    x1: 24,
+                    y1: 22,
+                    net_id: 0,
+                    layer,
+                    flags: 0,
+                },
+            );
+        }
+        encode_sor1(&diagram).expect("own-net interior port must encode")
+    }
+
+    #[test]
+    fn ffi_verify_accepts_own_net_interior_port() {
+        for layer in [0u8, 1] {
+            for split in [false, true] {
+                let bytes = own_net_interior_port_bytes(layer, split);
+                let mut certified = 0u8;
+                let rc =
+                    unsafe { sub_orthoroute_verify(bytes.as_ptr(), bytes.len(), &mut certified) };
+                assert_eq!(rc, SUB_ORTHOROUTE_OK);
+                assert_eq!(certified, 1);
+            }
+        }
+    }
 }

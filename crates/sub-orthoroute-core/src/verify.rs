@@ -292,6 +292,7 @@ fn nets_agree(graph: &PortGraph, diagram: &RoutedDiagram) -> (bool, usize) {
     let diagram_port_ids: BTreeSet<u32> = diagram.ports.iter().map(|p| p.id).collect();
 
     let mut graph_net_ids = BTreeSet::new();
+    let mut graph_all_net_ports = BTreeSet::new();
     for net in &graph.nets {
         if !graph_net_ids.insert(net.id) {
             ok = false;
@@ -311,10 +312,15 @@ fn nets_agree(graph: &PortGraph, diagram: &RoutedDiagram) -> (bool, usize) {
                 ok = false;
                 bad += 1;
             }
+            if !graph_all_net_ports.insert(pid) {
+                ok = false;
+                bad += 1;
+            }
         }
     }
 
     let mut diagram_net_ids = BTreeSet::new();
+    let mut diagram_all_net_ports = BTreeSet::new();
     let mut diagram_members: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
     for net in &diagram.nets {
         if !diagram_net_ids.insert(net.net_id) {
@@ -343,6 +349,10 @@ fn nets_agree(graph: &PortGraph, diagram: &RoutedDiagram) -> (bool, usize) {
                 bad += 1;
             }
             if !seen.insert(pid) {
+                ok = false;
+                bad += 1;
+            }
+            if !diagram_all_net_ports.insert(pid) {
                 ok = false;
                 bad += 1;
             }
@@ -693,6 +703,23 @@ fn build_geom_conn(
     (point_id, uf)
 }
 
+fn net_owned_geometry(
+    diagram: &RoutedDiagram,
+    net_id: u32,
+    segs_by_net: &BTreeMap<u32, Vec<usize>>,
+    vias_by_net: &BTreeMap<u32, Vec<usize>>,
+) -> (Vec<crate::WireSegment>, Vec<crate::Via>) {
+    let mut segs = Vec::new();
+    if let Some(list) = segs_by_net.get(&net_id) {
+        segs.extend(list.iter().map(|&i| diagram.segments[i]));
+    }
+    let mut vias = Vec::new();
+    if let Some(list) = vias_by_net.get(&net_id) {
+        vias.extend(list.iter().map(|&i| diagram.vias[i]));
+    }
+    (segs, vias)
+}
+
 /// Connectivity of one net using only segments and vias that declare `net_id`.
 fn own_net_missing(
     diagram: &RoutedDiagram,
@@ -702,16 +729,17 @@ fn own_net_missing(
     segs_by_net: &BTreeMap<u32, Vec<usize>>,
     vias_by_net: &BTreeMap<u32, Vec<usize>>,
 ) -> usize {
-    let mut segs = Vec::new();
-    if let Some(list) = segs_by_net.get(&net_id) {
-        segs.extend(list.iter().map(|&i| diagram.segments[i]));
-    }
-    let mut vias = Vec::new();
-    if let Some(list) = vias_by_net.get(&net_id) {
-        vias.extend(list.iter().map(|&i| diagram.vias[i]));
-    }
+    let (segs, vias) = net_owned_geometry(diagram, net_id, segs_by_net, vias_by_net);
     let (point_id, mut uf) = build_geom_conn(&segs, &vias);
-    own_port_missing(diagram.layer_count, port_ids, port_xy, &point_id, &mut uf)
+    own_port_missing(
+        diagram.layer_count,
+        port_ids,
+        port_xy,
+        &segs,
+        &vias,
+        &point_id,
+        &mut uf,
+    )
 }
 
 fn segment_covers_xy(s: &crate::WireSegment, x: i32, y: i32) -> bool {
@@ -725,9 +753,8 @@ fn segment_covers_xy(s: &crate::WireSegment, x: i32, y: i32) -> bool {
 }
 
 fn owned_layer_root(
-    diagram: &RoutedDiagram,
-    segs: &[usize],
-    vias: &[usize],
+    segs: &[crate::WireSegment],
+    vias: &[crate::Via],
     point_id: &BTreeMap<(i32, i32, u8), usize>,
     uf: &mut UnionFind,
     pt: (i32, i32, u8),
@@ -735,8 +762,7 @@ fn owned_layer_root(
     let (x, y, layer) = pt;
     let mut touches = false;
     let mut interior_root = None;
-    for &i in segs {
-        let s = &diagram.segments[i];
+    for s in segs {
         if s.layer == layer && segment_covers_xy(s, x, y) {
             touches = true;
             if interior_root.is_none() {
@@ -745,8 +771,7 @@ fn owned_layer_root(
         }
     }
     if !touches {
-        for &i in vias {
-            let v = &diagram.vias[i];
+        for v in vias {
             if v.x == x && v.y == y && (v.from_layer == layer || v.to_layer == layer) {
                 touches = true;
                 break;
@@ -762,29 +787,100 @@ fn owned_layer_root(
     interior_root.map(|id| uf.find(id))
 }
 
+/// Roots of every layer on which this net's own wires or vias touch `(x, y)`.
+fn owned_port_roots(
+    layer_count: u8,
+    segs: &[crate::WireSegment],
+    vias: &[crate::Via],
+    point_id: &BTreeMap<(i32, i32, u8), usize>,
+    uf: &mut UnionFind,
+    x: i32,
+    y: i32,
+) -> BTreeSet<usize> {
+    let mut roots = BTreeSet::new();
+    for layer in 0..layer_count {
+        if let Some(root) = owned_layer_root(segs, vias, point_id, uf, (x, y, layer)) {
+            roots.insert(root);
+        }
+    }
+    roots
+}
+
+fn collect_port_root_sets(
+    layer_count: u8,
+    port_ids: &[u32],
+    port_xy: &BTreeMap<u32, (i32, i32)>,
+    segs: &[crate::WireSegment],
+    vias: &[crate::Via],
+    point_id: &BTreeMap<(i32, i32, u8), usize>,
+    uf: &mut UnionFind,
+) -> (Vec<BTreeSet<usize>>, usize) {
+    let mut port_roots = Vec::with_capacity(port_ids.len());
+    let mut missing_ports = 0usize;
+    for &pid in port_ids {
+        let Some(&(px, py)) = port_xy.get(&pid) else {
+            missing_ports += 1;
+            port_roots.push(BTreeSet::new());
+            continue;
+        };
+        let roots = owned_port_roots(layer_count, segs, vias, point_id, uf, px, py);
+        if roots.is_empty() {
+            missing_ports += 1;
+        }
+        port_roots.push(roots);
+    }
+    (port_roots, missing_ports)
+}
+
+/// Ports that share any touched root belong to one connected component.
+fn missing_links_from_port_roots(port_roots: &[BTreeSet<usize>], missing_ports: usize) -> usize {
+    let n = port_roots.len();
+    let mut uf = UnionFind::new(n);
+    let mut root_ports: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (i, roots) in port_roots.iter().enumerate() {
+        for &root in roots {
+            root_ports.entry(root).or_default().push(i);
+        }
+    }
+    for ports in root_ports.values() {
+        for pair in ports.windows(2) {
+            uf.union(pair[0], pair[1]);
+        }
+    }
+    let mut components = BTreeSet::new();
+    for (i, roots) in port_roots.iter().enumerate() {
+        if !roots.is_empty() {
+            components.insert(uf.find(i));
+        }
+    }
+    (components.len() + missing_ports).saturating_sub(1)
+}
+
 fn own_port_missing(
     layer_count: u8,
     port_ids: &[u32],
     port_xy: &BTreeMap<u32, (i32, i32)>,
+    segs: &[crate::WireSegment],
+    vias: &[crate::Via],
     point_id: &BTreeMap<(i32, i32, u8), usize>,
     uf: &mut UnionFind,
 ) -> usize {
-    let mut own_roots: BTreeSet<usize> = BTreeSet::new();
-    let mut own_unwired = 0usize;
-    for &pid in port_ids {
-        let Some(&(px, py)) = port_xy.get(&pid) else {
-            own_unwired += 1;
-            continue;
-        };
-        let found = (0..layer_count)
-            .find_map(|l| point_id.get(&(px, py, l)).copied().map(|id| uf.find(id)));
-        if let Some(root) = found {
-            own_roots.insert(root);
-        } else {
-            own_unwired += 1;
+    let (port_roots, missing_ports) =
+        collect_port_root_sets(layer_count, port_ids, port_xy, segs, vias, point_id, uf);
+    missing_links_from_port_roots(&port_roots, missing_ports)
+}
+
+fn shared_port_membership_count<'a, I>(nets: I) -> usize
+where
+    I: IntoIterator<Item = (u32, &'a [u32])>,
+{
+    let mut owners: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+    for (net_id, port_ids) in nets {
+        for &pid in port_ids {
+            owners.entry(pid).or_default().insert(net_id);
         }
     }
-    (own_roots.len() + own_unwired).saturating_sub(1)
+    owners.values().filter(|nets| nets.len() > 1).count()
 }
 
 /// Verify a decoded diagram against serialized expected net memberships.
@@ -833,58 +929,44 @@ pub fn verify_connectivity(graph: &PortGraph, diagram: &RoutedDiagram) -> Certif
         vias_by_net.entry(v.net_id).or_default().push(i);
     }
 
-    let mut port_roots: BTreeMap<u32, usize> = BTreeMap::new();
     let mut dangling_stubs = bad_ports;
     let port_xy: BTreeMap<u32, (i32, i32)> =
         diagram.ports.iter().map(|p| (p.id, (p.x, p.y))).collect();
-    let mut port_used_by_net: BTreeSet<u32> = BTreeSet::new();
-    let mut port_net: BTreeMap<u32, u32> = BTreeMap::new();
-    for net in &graph.nets {
-        if net.port_ids.len() >= 2 {
-            for &pid in &net.port_ids {
-                port_used_by_net.insert(pid);
-                port_net.entry(pid).or_insert(net.id);
-            }
-        }
-    }
-    for &pid in &port_used_by_net {
-        let Some(&(px, py)) = port_xy.get(&pid) else {
-            dangling_stubs += 1;
-            continue;
-        };
-        let Some(&net_id) = port_net.get(&pid) else {
-            dangling_stubs += 1;
-            continue;
-        };
-        let empty: &[usize] = &[];
-        let segs = segs_by_net.get(&net_id).map(Vec::as_slice).unwrap_or(empty);
-        let vias = vias_by_net.get(&net_id).map(Vec::as_slice).unwrap_or(empty);
-        let found = (0..diagram.layer_count)
-            .find_map(|l| owned_layer_root(diagram, segs, vias, &point_id, &mut uf, (px, py, l)));
-        if let Some(root) = found {
-            port_roots.insert(pid, root);
-        } else {
-            dangling_stubs += 1;
-        }
+    let shared_ports = shared_port_membership_count(
+        graph
+            .nets
+            .iter()
+            .map(|net| (net.id, net.port_ids.as_slice())),
+    )
+    .max(shared_port_membership_count(
+        diagram
+            .nets
+            .iter()
+            .map(|net| (net.net_id, net.port_ids.as_slice())),
+    ));
+    if shared_ports > 0 {
+        nets_ok = false;
     }
 
     let mut missing_links = bad_nets;
-    let mut unintended_shorts = 0usize;
+    let mut unintended_shorts = shared_ports;
     let mut root_owner: BTreeMap<usize, u32> = BTreeMap::new();
     for net in &graph.nets {
         if net.port_ids.len() < 2 {
             continue;
         }
-        let mut port_net_roots: BTreeSet<usize> = BTreeSet::new();
-        let mut missing_ports = 0usize;
-        for &pid in &net.port_ids {
-            if let Some(&r) = port_roots.get(&pid) {
-                port_net_roots.insert(r);
-            } else {
-                missing_ports += 1;
-            }
-        }
-        let global_missing = (port_net_roots.len() + missing_ports).saturating_sub(1);
+        let (segs, vias) = net_owned_geometry(diagram, net.id, &segs_by_net, &vias_by_net);
+        let (port_root_sets, missing_ports) = collect_port_root_sets(
+            diagram.layer_count,
+            &net.port_ids,
+            &port_xy,
+            &segs,
+            &vias,
+            &point_id,
+            &mut uf,
+        );
+        dangling_stubs += missing_ports;
+        let global_missing = missing_links_from_port_roots(&port_root_sets, missing_ports);
         let own_missing = own_net_missing(
             diagram,
             net.id,

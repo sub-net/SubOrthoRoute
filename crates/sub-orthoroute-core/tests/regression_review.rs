@@ -3268,3 +3268,225 @@ fn layered_port_pass_is_subdivision_invariant() {
         }
     }
 }
+
+fn rewrite_all_memberships(diagram: &RoutedDiagram, memberships: &[Vec<u32>]) -> Vec<u8> {
+    let bytes = encode_sor1(diagram).unwrap();
+    let mem_off =
+        64 + diagram.nodes.len() * 32 + diagram.ports.len() * 32 + diagram.nets.len() * 16;
+    let old_mem: usize = diagram.nets.iter().map(|n| 4 + n.port_ids.len() * 4).sum();
+    let unpadded = unpadded_payload_len(diagram);
+
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&bytes[64..mem_off]);
+    for ids in memberships {
+        payload.extend_from_slice(&(ids.len() as u32).to_le_bytes());
+        for &id in ids {
+            payload.extend_from_slice(&id.to_le_bytes());
+        }
+    }
+    payload.extend_from_slice(&bytes[mem_off + old_mem..64 + unpadded]);
+    let pad = (8 - (payload.len() % 8)) % 8;
+    payload.resize(payload.len() + pad, 0);
+
+    let mut out = bytes[..64].to_vec();
+    out[52..60].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+    out.extend_from_slice(&payload);
+    out.extend_from_slice(&0u32.to_le_bytes());
+    recrc(&mut out);
+    out
+}
+
+fn shared_port_membership_fixture(
+    reverse_graph: bool,
+    reverse_diag: bool,
+) -> (PortGraph, RoutedDiagram) {
+    let mut g = crossing_graph();
+    g.nets[0].port_ids = vec![1, 2, 4];
+    g.nets[1].port_ids = vec![1, 2];
+    let mut d = layered_port_pass_diagram(0, 1, true);
+    d.nets[0].port_ids = vec![1, 2, 4];
+    d.nets[1].port_ids = vec![1, 2];
+    d.nets[0].layer = 0;
+    d.nets[1].layer = 1;
+    d.segments = vec![
+        WireSegment {
+            x0: 4,
+            y0: 6,
+            x1: 4,
+            y1: 22,
+            net_id: 0,
+            layer: 0,
+            flags: 0,
+        },
+        WireSegment {
+            x0: 4,
+            y0: 22,
+            x1: 14,
+            y1: 22,
+            net_id: 0,
+            layer: 0,
+            flags: 0,
+        },
+        WireSegment {
+            x0: 14,
+            y0: 22,
+            x1: 24,
+            y1: 22,
+            net_id: 0,
+            layer: 0,
+            flags: 0,
+        },
+        WireSegment {
+            x0: 24,
+            y0: 22,
+            x1: 24,
+            y1: 6,
+            net_id: 0,
+            layer: 0,
+            flags: 0,
+        },
+        WireSegment {
+            x0: 4,
+            y0: 6,
+            x1: 4,
+            y1: 10,
+            net_id: 1,
+            layer: 1,
+            flags: 0,
+        },
+        WireSegment {
+            x0: 4,
+            y0: 10,
+            x1: 24,
+            y1: 10,
+            net_id: 1,
+            layer: 1,
+            flags: 0,
+        },
+        WireSegment {
+            x0: 24,
+            y0: 10,
+            x1: 24,
+            y1: 6,
+            net_id: 1,
+            layer: 1,
+            flags: 0,
+        },
+    ];
+    d.nets[0].seg_start = 0;
+    d.nets[0].seg_count = 4;
+    d.nets[1].seg_start = 4;
+    d.nets[1].seg_count = 3;
+    if reverse_graph {
+        g.nets.reverse();
+    }
+    if reverse_diag {
+        d.nets.reverse();
+    }
+    (g, d)
+}
+
+fn assert_same_uncertified(
+    a: &sub_orthoroute_core::CertificateReport,
+    b: &sub_orthoroute_core::CertificateReport,
+) {
+    assert!(!a.certified, "{a:?}");
+    assert!(!b.certified, "{b:?}");
+    assert_eq!(a.certified, b.certified, "{a:?} vs {b:?}");
+    assert_eq!(a.missing_links, b.missing_links, "{a:?} vs {b:?}");
+    assert_eq!(a.unintended_shorts, b.unintended_shorts, "{a:?} vs {b:?}");
+    assert_eq!(a.node_overlaps, b.node_overlaps, "{a:?} vs {b:?}");
+    assert_eq!(
+        a.illegal_shared_segments, b.illegal_shared_segments,
+        "{a:?} vs {b:?}"
+    );
+    assert_eq!(a.dangling_stubs, b.dangling_stubs, "{a:?} vs {b:?}");
+    assert_eq!(a.wire_node_hits, b.wire_node_hits, "{a:?} vs {b:?}");
+}
+
+#[test]
+fn shared_port_membership_is_rejected_independent_of_net_order() {
+    let (g01, d01) = shared_port_membership_fixture(false, false);
+    assert_eq!(
+        sub_orthoroute_core::layout::validate_graph(&g01).unwrap_err(),
+        RouteError::DuplicateId
+    );
+    assert_eq!(
+        layout_and_route(&g01, &RouteOptions::default()).unwrap_err(),
+        RouteError::DuplicateId
+    );
+    assert_eq!(encode_sor1(&d01).unwrap_err(), RouteError::DuplicateId);
+
+    let mut legal = d01.clone();
+    legal.nets[0].port_ids = vec![1, 2];
+    legal.nets[1].port_ids = vec![3, 4];
+    let crafted = rewrite_all_memberships(&legal, &[vec![1, 2, 4], vec![1, 2]]);
+    assert_eq!(decode_sor1(&crafted).unwrap_err(), RouteError::DuplicateId);
+
+    let baseline_conn = verify_connectivity(&g01, &d01);
+    let baseline_recon = verify_routed_diagram(&d01);
+    assert!(!baseline_conn.certified, "{baseline_conn:?}");
+    assert!(!baseline_recon.certified, "{baseline_recon:?}");
+
+    for reverse_graph in [false, true] {
+        for reverse_diag in [false, true] {
+            let (g, d) = shared_port_membership_fixture(reverse_graph, reverse_diag);
+            assert_eq!(
+                sub_orthoroute_core::layout::validate_graph(&g).unwrap_err(),
+                RouteError::DuplicateId
+            );
+            assert_eq!(encode_sor1(&d).unwrap_err(), RouteError::DuplicateId);
+            let conn = verify_connectivity(&g, &d);
+            let recon = verify_routed_diagram(&d);
+            assert_same_uncertified(&baseline_conn, &conn);
+            assert_same_uncertified(&baseline_recon, &recon);
+            assert_same_uncertified(&conn, &recon);
+        }
+    }
+
+    let (g10, _) = shared_port_membership_fixture(true, false);
+    assert_eq!(g10.nets[0].id, 1);
+    assert_eq!(g10.nets[1].id, 0);
+}
+
+fn own_net_interior_port_fixture(layer: u8, split: bool) -> (PortGraph, RoutedDiagram) {
+    let mut g = crossing_graph();
+    g.nodes.retain(|n| n.id != 2);
+    g.ports.retain(|p| p.id != 3);
+    g.nets = vec![NetSpec {
+        id: 0,
+        port_ids: vec![1, 2, 4],
+        kind: 0,
+        preferred_layer: layer,
+    }];
+    let mut d = layered_port_pass_diagram(layer, 1, split);
+    d.nodes.retain(|n| n.id != 2);
+    d.ports.retain(|p| p.id != 3);
+    d.nets = vec![RoutedNet {
+        net_id: 0,
+        kind: 0,
+        layer,
+        seg_start: 0,
+        seg_count: if split { 4 } else { 3 },
+        port_ids: vec![1, 2, 4],
+    }];
+    d.segments.retain(|s| s.net_id == 0);
+    d.crossing_count = 0;
+    (g, d)
+}
+
+#[test]
+fn own_net_interior_port_is_subdivision_invariant() {
+    for layer in [0u8, 1] {
+        for split in [false, true] {
+            let (g, d) = own_net_interior_port_fixture(layer, split);
+            assert_certified_clean(&verify_connectivity(&g, &d));
+            assert_certified_clean(&verify_routed_diagram(&d));
+
+            let bytes = encode_sor1(&d).expect("own-net interior port must encode");
+            let decoded = decode_sor1(&bytes).expect("own-net interior port SOR1 must decode");
+            assert_certified_clean(&verify_connectivity(&g, &decoded));
+            assert_certified_clean(&verify_routed_diagram(&decoded));
+        }
+    }
+}

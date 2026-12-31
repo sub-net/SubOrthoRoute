@@ -77,6 +77,7 @@ pub fn validate_graph(graph: &PortGraph) -> Result<(), RouteError> {
         }
     }
     let mut net_ids = BTreeSet::new();
+    let mut all_net_ports = BTreeSet::new();
     for net in &graph.nets {
         if !net_ids.insert(net.id) {
             return Err(RouteError::DuplicateId);
@@ -90,6 +91,9 @@ pub fn validate_graph(graph: &PortGraph) -> Result<(), RouteError> {
                 return Err(RouteError::MissingPort);
             }
             if !seen_in_net.insert(pid) {
+                return Err(RouteError::DuplicateId);
+            }
+            if !all_net_ports.insert(pid) {
                 return Err(RouteError::DuplicateId);
             }
         }

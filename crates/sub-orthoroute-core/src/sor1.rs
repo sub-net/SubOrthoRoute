@@ -246,6 +246,7 @@ pub fn encode_sor1(d: &RoutedDiagram) -> Result<Vec<u8>, RouteError> {
 
     // 3b. Expected net-to-port memberships (u32 count + u32 ids per net).
     let mut membership_words = 0usize;
+    let mut all_net_ports = BTreeSet::new();
     for net in &d.nets {
         membership_words = membership_words
             .checked_add(1)
@@ -261,6 +262,9 @@ pub fn encode_sor1(d: &RoutedDiagram) -> Result<Vec<u8>, RouteError> {
                 return Err(RouteError::MissingPort);
             }
             if !seen.insert(pid) {
+                return Err(RouteError::DuplicateId);
+            }
+            if !all_net_ports.insert(pid) {
                 return Err(RouteError::DuplicateId);
             }
             payload.extend_from_slice(&pid.to_le_bytes());
@@ -494,6 +498,7 @@ pub fn decode_sor1(bytes: &[u8]) -> Result<RoutedDiagram, RouteError> {
     }
 
     let mut membership_words = 0usize;
+    let mut all_net_ports = BTreeSet::new();
     for net in &mut nets {
         if pos.checked_add(4).ok_or(RouteError::AllocationLimit)? > payload.len() {
             return Err(RouteError::TruncatedInput);
@@ -523,6 +528,9 @@ pub fn decode_sor1(bytes: &[u8]) -> Result<RoutedDiagram, RouteError> {
                 return Err(RouteError::MissingPort);
             }
             if !seen.insert(pid) {
+                return Err(RouteError::DuplicateId);
+            }
+            if !all_net_ports.insert(pid) {
                 return Err(RouteError::DuplicateId);
             }
             ids.push(pid);
