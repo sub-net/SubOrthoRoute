@@ -46,28 +46,28 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "sub-orthoroute-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "sub-orthoroute-core",
 ]
 
 [[package]]
 name = "sub-orthoroute-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libm",
 ]
 
 [[package]]
 name = "sub-orthoroute-ffi"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "sub-orthoroute-core",
 ]
 
 [[package]]
 name = "sub-orthoroute-wasm"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "sub-orthoroute-core",
  "wasm-bindgen",
