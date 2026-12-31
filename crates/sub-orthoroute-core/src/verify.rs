@@ -140,6 +140,101 @@ pub(crate) fn graph_hierarchy_is_valid(nodes: &[NodeSpec]) -> bool {
     hierarchy_pairs_are_valid(nodes.len(), |i| nodes[i].id, |i| nodes[i].parent_id)
 }
 
+fn port_attached_to_node(node: &crate::PlacedNode, port: &crate::PlacedPort) -> bool {
+    if node.w == 0 || node.h == 0 {
+        return false;
+    }
+    let (x0, y0, x1, y1) = crate::node_box(node);
+    let off = i64::from(port.offset);
+    let px = i64::from(port.x);
+    let py = i64::from(port.y);
+    match port.side {
+        Side::North => px == x0 + off && py == y0 && off <= i64::from(node.w),
+        Side::South => px == x0 + off && py == y1 && off <= i64::from(node.w),
+        Side::West => px == x0 && py == y0 + off && off <= i64::from(node.h),
+        Side::East => px == x1 && py == y0 + off && off <= i64::from(node.h),
+    }
+}
+
+/// O(N + P) port ownership, uniqueness, side, and geometric attachment check.
+/// Returns `(ok, offending_count)`.
+fn ports_and_nets_agree(graph: &PortGraph, diagram: &RoutedDiagram) -> (bool, usize) {
+    let mut bad = 0usize;
+    let mut ok = true;
+
+    let mut graph_port_ids = BTreeSet::new();
+    for p in &graph.ports {
+        if !graph_port_ids.insert(p.id) {
+            ok = false;
+            bad += 1;
+        }
+    }
+    let mut diagram_port_ids = BTreeSet::new();
+    for p in &diagram.ports {
+        if !diagram_port_ids.insert(p.id) {
+            ok = false;
+            bad += 1;
+        }
+    }
+    if diagram.ports.len() != graph.ports.len() {
+        ok = false;
+        bad += 1;
+    }
+
+    let mut diagram_ports: BTreeMap<u32, &crate::PlacedPort> = BTreeMap::new();
+    for p in &diagram.ports {
+        diagram_ports.entry(p.id).or_insert(p);
+    }
+    let mut diagram_nodes: BTreeMap<u32, &crate::PlacedNode> = BTreeMap::new();
+    for n in &diagram.nodes {
+        diagram_nodes.entry(n.id).or_insert(n);
+    }
+
+    for gp in &graph.ports {
+        match diagram_ports.get(&gp.id) {
+            Some(dp) if dp.node_id == gp.node_id && dp.side == gp.side => {
+                if !diagram_nodes.contains_key(&gp.node_id) {
+                    ok = false;
+                    bad += 1;
+                }
+            }
+            _ => {
+                ok = false;
+                bad += 1;
+            }
+        }
+    }
+
+    for p in &diagram.ports {
+        let Some(node) = diagram_nodes.get(&p.node_id) else {
+            ok = false;
+            bad += 1;
+            continue;
+        };
+        if !port_attached_to_node(node, p) {
+            ok = false;
+            bad += 1;
+        }
+    }
+
+    let mut net_ids = BTreeSet::new();
+    for net in &graph.nets {
+        if !net_ids.insert(net.id) {
+            ok = false;
+            bad += 1;
+        }
+        let mut seen = BTreeSet::new();
+        for &pid in &net.port_ids {
+            if !seen.insert(pid) {
+                ok = false;
+                bad += 1;
+            }
+        }
+    }
+
+    (ok, bad)
+}
+
 fn graph_diagram_parents_agree(graph: &PortGraph, diagram: &RoutedDiagram) -> bool {
     if diagram.nodes.len() != graph.nodes.len() {
         return false;
@@ -334,12 +429,9 @@ pub fn reconstruct_graph(diagram: &RoutedDiagram) -> PortGraph {
 
     let mut nets = Vec::with_capacity(diagram.nets.len());
     for net in &diagram.nets {
-        let mut port_ids = net.port_ids.clone();
-        port_ids.sort_unstable();
-        port_ids.dedup();
         nets.push(NetSpec {
             id: net.net_id,
-            port_ids,
+            port_ids: net.port_ids.clone(),
             kind: net.kind,
             preferred_layer: net.layer,
         });
@@ -358,6 +450,7 @@ pub fn verify_connectivity(graph: &PortGraph, diagram: &RoutedDiagram) -> Certif
     let hierarchy_ok = graph_hierarchy_is_valid(&graph.nodes)
         && placed_hierarchy_is_valid(&diagram.nodes)
         && graph_diagram_parents_agree(graph, diagram);
+    let (ports_ok, bad_ports) = ports_and_nets_agree(graph, diagram);
     let mut node_overlaps = count_node_overlaps(diagram, hierarchy_ok);
     if !hierarchy_ok && diagram.nodes.len() < 2 {
         node_overlaps = node_overlaps.saturating_add(1);
@@ -450,7 +543,7 @@ pub fn verify_connectivity(graph: &PortGraph, diagram: &RoutedDiagram) -> Certif
     }
 
     let mut port_roots: BTreeMap<u32, usize> = BTreeMap::new();
-    let mut dangling_stubs = 0usize;
+    let mut dangling_stubs = bad_ports;
     let port_xy: BTreeMap<u32, (i32, i32)> =
         diagram.ports.iter().map(|p| (p.id, (p.x, p.y))).collect();
     let mut port_used_by_net: BTreeSet<u32> = BTreeSet::new();
@@ -503,6 +596,7 @@ pub fn verify_connectivity(graph: &PortGraph, diagram: &RoutedDiagram) -> Certif
     }
 
     let certified = hierarchy_ok
+        && ports_ok
         && missing_links == 0
         && unintended_shorts == 0
         && node_overlaps == 0

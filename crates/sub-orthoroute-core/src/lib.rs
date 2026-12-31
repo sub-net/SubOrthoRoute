@@ -302,9 +302,9 @@ pub struct PlacedPort {
 
 /// Net output directory record (matches `SOR1` 16-byte net layout).
 ///
-/// `port_ids` is the expected membership list. `SOR1` stores it in a section
-/// after the tile items so decode/verify can check connectivity without
-/// inferring members from leftover wires.
+/// `port_ids` is the expected membership list. `SOR1` stores it immediately
+/// after the net directory (Section 3b) so decode/verify can check
+/// connectivity without inferring members from leftover wires.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RoutedNet {
     pub net_id: u32,

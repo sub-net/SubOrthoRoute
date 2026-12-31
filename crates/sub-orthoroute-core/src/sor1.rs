@@ -206,7 +206,15 @@ pub fn encode_sor1(d: &RoutedDiagram) -> Result<Vec<u8>, RouteError> {
     }
 
     // 3. Nets (16 bytes each)
+    let mut port_ids = BTreeSet::new();
+    for p in &d.ports {
+        port_ids.insert(p.id);
+    }
+    let mut net_ids = BTreeSet::new();
     for net in &d.nets {
+        if !net_ids.insert(net.net_id) {
+            return Err(RouteError::DuplicateId);
+        }
         if net.layer >= d.layer_count {
             return Err(RouteError::InvalidLayerCount);
         }
@@ -236,7 +244,14 @@ pub fn encode_sor1(d: &RoutedDiagram) -> Result<Vec<u8>, RouteError> {
             return Err(RouteError::PayloadTooLarge);
         }
         payload.extend_from_slice(&(net.port_ids.len() as u32).to_le_bytes());
+        let mut seen = BTreeSet::new();
         for &pid in &net.port_ids {
+            if !port_ids.contains(&pid) {
+                return Err(RouteError::MissingPort);
+            }
+            if !seen.insert(pid) {
+                return Err(RouteError::DuplicateId);
+            }
             payload.extend_from_slice(&pid.to_le_bytes());
         }
     }

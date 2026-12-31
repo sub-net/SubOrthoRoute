@@ -1415,16 +1415,183 @@ fn sentinel_max_node_id_is_rejected_everywhere() {
     assert_eq!(decode_sor1(&bytes).unwrap_err(), RouteError::InvalidGraph);
 }
 
+fn two_port_graph() -> PortGraph {
+    PortGraph {
+        nodes: vec![
+            NodeSpec {
+                id: 29,
+                parent_id: u32::MAX,
+                width: 8,
+                height: 6,
+                kind: 0,
+                depth_priority: 1,
+            },
+            NodeSpec {
+                id: 2,
+                parent_id: u32::MAX,
+                width: 8,
+                height: 6,
+                kind: 0,
+                depth_priority: 1,
+            },
+        ],
+        ports: vec![
+            PortSpec {
+                id: 301,
+                node_id: 29,
+                side: Side::South,
+                offset: 1,
+                group_id: 1,
+                fixed_order: false,
+            },
+            PortSpec {
+                id: 902,
+                node_id: 2,
+                side: Side::North,
+                offset: 1,
+                group_id: 2,
+                fixed_order: false,
+            },
+        ],
+        nets: vec![NetSpec {
+            id: 0,
+            port_ids: vec![301, 902],
+            kind: 0,
+            preferred_layer: 0,
+        }],
+    }
+}
+
+fn assert_uncertified_direct_and_roundtrip(
+    graph: &PortGraph,
+    diagram: &sub_orthoroute_core::RoutedDiagram,
+) {
+    let cert = verify_connectivity(graph, diagram);
+    assert!(!cert.certified, "{cert:?}");
+    let recon = verify_routed_diagram(diagram);
+    assert!(!recon.certified, "{recon:?}");
+    let bytes = encode_sor1(diagram).unwrap();
+    let decoded = decode_sor1(&bytes).unwrap();
+    let cert = verify_connectivity(graph, &decoded);
+    assert!(!cert.certified, "{cert:?}");
+    let recon = verify_routed_diagram(&decoded);
+    assert!(!recon.certified, "{recon:?}");
+}
+
+fn wide_obstacle_box() -> (i64, i64, i64, i64) {
+    let min_x = -10i64;
+    let max_x = i64::from(i32::MAX);
+    let min_y = 0i64;
+    let max_y = 8i64;
+    let w = (max_x - min_x - 2).max(1).min(i64::from(u32::MAX));
+    let h = (max_y - min_y - 2).max(1).min(i64::from(u32::MAX));
+    let x0 = min_x + 1;
+    let y0 = min_y + 1;
+    (x0, y0, x0 + w, y0 + h)
+}
+
+fn ortho_segment_hits_box(seg: (i32, i32, i32, i32), box_: (i64, i64, i64, i64)) -> bool {
+    let (x0, y0, x1, y1) = seg;
+    let (nx0, ny0, nx1, ny1) = box_;
+    if x0 == x1 {
+        let x = i64::from(x0);
+        if x <= nx0 || x >= nx1 {
+            return false;
+        }
+        let lo = i64::from(y0.min(y1));
+        let hi = i64::from(y0.max(y1));
+        lo < ny1 && hi > ny0
+    } else if y0 == y1 {
+        let y = i64::from(y0);
+        if y <= ny0 || y >= ny1 {
+            return false;
+        }
+        let lo = i64::from(x0.min(x1));
+        let hi = i64::from(x0.max(x1));
+        lo < nx1 && hi > nx0
+    } else {
+        true
+    }
+}
+
 #[test]
-fn cdt_sleeve_ortho_wide_obstacle_does_not_panic() {
+fn cdt_sleeve_ortho_wide_obstacle_routes_clear() {
     let corners = [(-10, 0), (i32::MAX, 0), (i32::MAX, 8), (-10, 8)];
+    let start = (-20, 4);
+    let goal = (i32::MAX, 20);
     let result = std::panic::catch_unwind(|| {
-        sub_orthoroute_core::cdt::route_cdt_sleeve_ortho((-20, 4), (i32::MAX, 20), &corners)
+        sub_orthoroute_core::cdt::route_cdt_sleeve_ortho(start, goal, &corners)
     });
+    let path = result
+        .expect("route_cdt_sleeve_ortho panicked on x=-10..i32::MAX")
+        .expect("wide obstacle route failed");
+    assert!(path.len() >= 2, "path has no segments: {path:?}");
+    assert_eq!(path[0], start);
+    assert_eq!(*path.last().unwrap(), goal);
+    let obstacle = wide_obstacle_box();
+    let mut segs = 0usize;
+    for w in path.windows(2) {
+        let (x0, y0) = w[0];
+        let (x1, y1) = w[1];
+        assert!(
+            x0 == x1 || y0 == y1,
+            "non-orthogonal segment {x0},{y0} -> {x1},{y1}"
+        );
+        if x0 != x1 || y0 != y1 {
+            segs += 1;
+        }
+        assert!(
+            !ortho_segment_hits_box((x0, y0, x1, y1), obstacle),
+            "segment {x0},{y0} -> {x1},{y1} hits the wide obstacle"
+        );
+    }
     assert!(
-        result.is_ok(),
-        "route_cdt_sleeve_ortho panicked on x=-10..i32::MAX"
+        segs > 0,
+        "path has no non-empty orthogonal segments: {path:?}"
     );
+}
+
+#[test]
+fn detached_or_misowned_ports_fail_certification() {
+    let g = two_port_graph();
+    let clean = layout_and_route(&g, &RouteOptions::default()).unwrap();
+    assert!(verify_connectivity(&g, &clean).certified);
+    assert!(verify_routed_diagram(&clean).certified);
+
+    let mut misowned = clean.clone();
+    let port = misowned.ports.iter_mut().find(|p| p.id == 301).unwrap();
+    port.node_id = 2;
+    assert_uncertified_direct_and_roundtrip(&g, &misowned);
+
+    let mut moved = clean.clone();
+    let node = moved.nodes.iter_mut().find(|n| n.id == 29).unwrap();
+    node.x = node.x.saturating_add(20);
+    assert_uncertified_direct_and_roundtrip(&g, &moved);
+}
+
+#[test]
+fn repeated_port_membership_in_a_net_is_rejected() {
+    let mut g = two_port_graph();
+    g.nets[0].port_ids = vec![301, 902, 301];
+    assert_eq!(
+        sub_orthoroute_core::layout::validate_graph(&g).unwrap_err(),
+        RouteError::DuplicateId
+    );
+    assert_eq!(
+        layout_and_route(&g, &RouteOptions::default()).unwrap_err(),
+        RouteError::DuplicateId
+    );
+
+    let clean_g = two_port_graph();
+    let mut d = layout_and_route(&clean_g, &RouteOptions::default()).unwrap();
+    d.nets[0].port_ids = vec![301, 902, 301];
+    assert_eq!(encode_sor1(&d).unwrap_err(), RouteError::DuplicateId);
+
+    let cert = verify_connectivity(
+        &g,
+        &layout_and_route(&clean_g, &RouteOptions::default()).unwrap(),
+    );
+    assert!(!cert.certified, "{cert:?}");
 }
 
 #[test]
