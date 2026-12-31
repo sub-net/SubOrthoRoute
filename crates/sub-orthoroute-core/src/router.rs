@@ -15,7 +15,78 @@ use crate::{
     FLAG_HAS_TILE_PYRAMID, FLAG_ORIGIN_BOTTOM_LEFT, MAX_ZOOM,
 };
 
-type IntervalMap = BTreeMap<(i32, u8), Vec<(i32, i32, u32)>>;
+type Occupied = Vec<(i32, i32, u32)>;
+
+/// Direct lookup around the port cluster for repeated outward track probes.
+/// Single-layer routing needs ordered range queries, so keeps all tracks sparse.
+#[derive(Default)]
+struct IntervalMap {
+    first: i64,
+    layers: usize,
+    slots: Vec<usize>,
+    tracks: Vec<Occupied>,
+    sparse: BTreeMap<(i32, u8), Occupied>,
+}
+
+impl IntervalMap {
+    fn columns(ports: &[PlacedPort], layers: usize) -> Self {
+        if layers < 2 || ports.is_empty() {
+            return Self::default();
+        }
+        // The column search never walks more than 4096 places either way.
+        let radius = ports.len().min(4096);
+        Self {
+            first: i64::from(ports[0].x) - radius as i64,
+            layers,
+            slots: vec![usize::MAX; (2 * radius + 1) * layers],
+            ..Self::default()
+        }
+    }
+
+    fn slot(&self, x: i32, layer: u8) -> Option<usize> {
+        let col = usize::try_from(i64::from(x) - self.first).ok()?;
+        if col >= self.slots.len() {
+            return None;
+        }
+        let i = col * self.layers + usize::from(layer);
+        (i < self.slots.len()).then_some(i)
+    }
+
+    fn free(&self, x: i32, layer: u8, y0: i32, y1: i32, net_id: u32) -> bool {
+        let list = if let Some(i) = self.slot(x, layer) {
+            self.tracks.get(self.slots[i])
+        } else {
+            self.sparse.get(&(x, layer))
+        };
+        let (lo, hi) = (y0.min(y1), y0.max(y1));
+        list.is_none_or(|l| l.iter().all(|&(a, b, id)| net_id == id || hi < a || lo > b))
+    }
+
+    fn occupy(&mut self, x: i32, layer: u8, y0: i32, y1: i32, net_id: u32) {
+        let list = if let Some(i) = self.slot(x, layer) {
+            if self.slots[i] == usize::MAX {
+                self.slots[i] = self.tracks.len();
+                self.tracks.push(Vec::new());
+            }
+            &mut self.tracks[self.slots[i]]
+        } else {
+            self.sparse.entry((x, layer)).or_default()
+        };
+        list.push((y0.min(y1), y0.max(y1), net_id));
+    }
+
+    fn crosses_foreign(&self, line: i32, start: i32, end: i32, net_id: u32) -> bool {
+        debug_assert!(self.slots.is_empty());
+        self.sparse
+            .range((start.min(end), 0)..=(start.max(end), 0))
+            .any(|(&(_, layer), list)| {
+                layer == 0
+                    && list
+                        .iter()
+                        .any(|&(a, b, id)| id != net_id && a <= line && line <= b)
+            })
+    }
+}
 
 fn escape_point_lane(p: &PlacedPort, lane: i32) -> Option<(i32, i32)> {
     let (dx, dy) = p.side.normal();
@@ -123,32 +194,6 @@ fn normalize_diagram_origin(diagram: &mut RoutedDiagram) -> Result<(), RouteErro
     diagram.bounds_w = checked_add_i32(max_x, 2)?;
     diagram.bounds_h = checked_add_i32(max_y, 2)?;
     Ok(())
-}
-
-fn free_v(map: &IntervalMap, x: i32, layer: u8, y0: i32, y1: i32, net_id: u32) -> bool {
-    let (lo, hi) = (y0.min(y1), y0.max(y1));
-    map.get(&(x, layer)).is_none_or(|list| {
-        list.iter()
-            .all(|&(a, b, oid)| oid == net_id || hi < a || lo > b)
-    })
-}
-
-fn free_h(map: &IntervalMap, y: i32, layer: u8, x0: i32, x1: i32, net_id: u32) -> bool {
-    let (lo, hi) = (x0.min(x1), x0.max(x1));
-    map.get(&(y, layer)).is_none_or(|list| {
-        list.iter()
-            .all(|&(a, b, oid)| oid == net_id || hi < a || lo > b)
-    })
-}
-
-fn occupy_v(map: &mut IntervalMap, x: i32, layer: u8, y0: i32, y1: i32, net_id: u32) {
-    let (lo, hi) = (y0.min(y1), y0.max(y1));
-    map.entry((x, layer)).or_default().push((lo, hi, net_id));
-}
-
-fn occupy_h(map: &mut IntervalMap, y: i32, layer: u8, x0: i32, x1: i32, net_id: u32) {
-    let (lo, hi) = (x0.min(x1), x0.max(x1));
-    map.entry((y, layer)).or_default().push((lo, hi, net_id));
 }
 
 struct RouteBuf<'a> {
@@ -334,7 +379,7 @@ fn push_seg(
     *buf.max_x = (*buf.max_x).max(x0).max(x1);
     *buf.max_y = (*buf.max_y).max(y0).max(y1);
     if y0 == y1 {
-        occupy_h(buf.used_h, y0, layer, x0, x1, net_id);
+        buf.used_h.occupy(y0, layer, x0, x1, net_id);
         buf.cells.push(BeltCell {
             x: x0,
             y: y0,
@@ -345,7 +390,7 @@ fn push_seg(
             net_id,
         });
     } else {
-        occupy_v(buf.used_v, x0, layer, y0, y1, net_id);
+        buf.used_v.occupy(x0, layer, y0, y1, net_id);
         buf.cells.push(BeltCell {
             x: x0,
             y: y0,
@@ -426,7 +471,7 @@ fn emit_polyline(
 #[allow(clippy::too_many_arguments)]
 fn connect_escape_to_trunk(
     buf: &mut RouteBuf<'_>,
-    nodes: &[PlacedNode],
+    nodes: &crate::Obstacles<'_>,
     start: (i32, i32),
     trunk_y: i32,
     net_id: u32,
@@ -438,8 +483,8 @@ fn connect_escape_to_trunk(
 ) -> Result<i32, RouteError> {
     let (sx, sy) = start;
     let try_col = |x: i32, v_layer: u8| -> bool {
-        !column_hits_node(nodes, x, sy, trunk_y)
-            && free_v(buf.used_v, x, v_layer, sy, trunk_y, net_id)
+        buf.used_v.free(x, v_layer, sy, trunk_y, net_id)
+            && nodes.hits(x, sy, x, trunk_y).next().is_none()
     };
 
     let mut chosen_x = sx;
@@ -466,8 +511,8 @@ fn connect_escape_to_trunk(
                     continue;
                 };
                 if try_col(cx, v_layer)
-                    && !row_hits_node(nodes, sy, sx, cx)
-                    && free_h(buf.used_h, sy, h_layer, sx, cx, net_id)
+                    && nodes.hits(sx, sy, cx, sy).next().is_none()
+                    && buf.used_h.free(sy, h_layer, sx, cx, net_id)
                 {
                     chosen_x = cx;
                     chosen_l = if layers >= 2 { v_layer } else { 0 };
@@ -505,30 +550,6 @@ fn connect_escape_to_trunk(
         }
     }
     Ok(chosen_x)
-}
-
-fn h_crosses_foreign(used_v: &IntervalMap, y: i32, x0: i32, x1: i32, net_id: u32) -> bool {
-    let (lo, hi) = (x0.min(x1), x0.max(x1));
-    used_v.iter().any(|(&(x, layer), list)| {
-        layer == 0
-            && x >= lo
-            && x <= hi
-            && list
-                .iter()
-                .any(|&(a, b, oid)| oid != net_id && y >= a && y <= b)
-    })
-}
-
-fn v_crosses_foreign(used_h: &IntervalMap, x: i32, y0: i32, y1: i32, net_id: u32) -> bool {
-    let (lo, hi) = (y0.min(y1), y0.max(y1));
-    used_h.iter().any(|(&(y, layer), list)| {
-        layer == 0
-            && y >= lo
-            && y <= hi
-            && list
-                .iter()
-                .any(|&(a, b, oid)| oid != net_id && x >= a && x <= b)
-    })
 }
 
 fn segment_on_node_boundary(nodes: &[PlacedNode], x0: i32, y0: i32, x1: i32, y1: i32) -> bool {
@@ -571,14 +592,14 @@ fn path_legal(buf: &RouteBuf<'_>, nodes: &[PlacedNode], pts: &[(i32, i32)], net_
         }
         if y0 == y1 {
             if row_hits_node(nodes, y0, x0, x1)
-                || !free_h(buf.used_h, y0, 0, x0, x1, net_id)
-                || h_crosses_foreign(buf.used_v, y0, x0, x1, net_id)
+                || !buf.used_h.free(y0, 0, x0, x1, net_id)
+                || buf.used_v.crosses_foreign(y0, x0, x1, net_id)
             {
                 return false;
             }
         } else if column_hits_node(nodes, x0, y0, y1)
-            || !free_v(buf.used_v, x0, 0, y0, y1, net_id)
-            || v_crosses_foreign(buf.used_h, x0, y0, y1, net_id)
+            || !buf.used_v.free(x0, 0, y0, y1, net_id)
+            || buf.used_h.crosses_foreign(x0, y0, y1, net_id)
         {
             return false;
         }
@@ -591,14 +612,14 @@ fn path_legal_occupy_only(buf: &RouteBuf<'_>, pts: &[(i32, i32)], net_id: u32) -
         let (x0, y0) = w[0];
         let (x1, y1) = w[1];
         if y0 == y1 {
-            if !free_h(buf.used_h, y0, 0, x0, x1, net_id)
-                || h_crosses_foreign(buf.used_v, y0, x0, x1, net_id)
+            if !buf.used_h.free(y0, 0, x0, x1, net_id)
+                || buf.used_v.crosses_foreign(y0, x0, x1, net_id)
             {
                 return false;
             }
         } else if x0 == x1
-            && (!free_v(buf.used_v, x0, 0, y0, y1, net_id)
-                || v_crosses_foreign(buf.used_h, x0, y0, y1, net_id))
+            && (!buf.used_v.free(x0, 0, y0, y1, net_id)
+                || buf.used_h.crosses_foreign(x0, y0, y1, net_id))
         {
             return false;
         }
@@ -923,17 +944,11 @@ pub fn layout_and_route(
     }
 
     let (nodes, ports, base_w, base_h, layout_crossings) = compute_layout(graph, opts)?;
-    let port_map: BTreeMap<u32, PlacedPort> = ports.iter().map(|&p| (p.id, p)).collect();
-    // Parent containers are not solid obstacles. Wires may run inside a parent
-    // while still avoiding child interiors.
-    let mut id_to_idx: BTreeMap<u32, usize> = BTreeMap::new();
-    for (i, n) in nodes.iter().enumerate() {
-        id_to_idx.insert(n.id, i);
-    }
+    // compute_layout orders both tables by id. Validated references are present.
     let mut is_parent = vec![false; nodes.len()];
     for n in &nodes {
         if n.parent_id != u32::MAX {
-            if let Some(&p) = id_to_idx.get(&n.parent_id) {
+            if let Ok(p) = nodes.binary_search_by_key(&n.parent_id, |n| n.id) {
                 is_parent[p] = true;
             }
         }
@@ -955,9 +970,16 @@ pub fn layout_and_route(
     let mut crossing_count = layout_crossings as u32;
 
     let layers = opts.layer_count as usize;
-    let mut used_v: IntervalMap = BTreeMap::new();
-    let mut used_h: IntervalMap = BTreeMap::new();
-    let keepouts = port_keepouts(&ports, &graph.nets);
+    let mut used_v = IntervalMap::columns(&ports, layers);
+    let mut used_h = IntervalMap::default();
+    let keepouts = if layers == 1 {
+        port_keepouts(&ports, &graph.nets)
+    } else {
+        Vec::new()
+    };
+    let obstacle_index = crate::Obstacles::new(obstacles.iter());
+    let min_top = nodes.iter().map(|n| n.y).min().unwrap_or(0);
+    let mut stub_ports = Vec::new();
 
     let mut net_indices: Vec<usize> = (0..graph.nets.len()).collect();
     net_indices.sort_by_key(|&i| graph.nets[i].id);
@@ -1011,9 +1033,12 @@ pub fn layout_and_route(
         let is_bus = u8::from(net.kind == 1 || opts.mode == RouteMode::BusRail);
 
         if net.port_ids.len() >= 2 {
-            let mut stub_ports: Vec<PlacedPort> = Vec::with_capacity(net.port_ids.len());
+            stub_ports.clear();
             for &pid in &net.port_ids {
-                stub_ports.push(port_map[&pid]);
+                let i = ports
+                    .binary_search_by_key(&pid, |p| p.id)
+                    .map_err(|_| RouteError::MissingPort)?;
+                stub_ports.push(ports[i]);
             }
 
             let mut buf = RouteBuf {
@@ -1082,7 +1107,6 @@ pub fn layout_and_route(
                 // ChannelGrid uses in-gap channels. BusRail uses rails below the layout.
                 let trunk_y = if opts.mode == RouteMode::ChannelGrid {
                     // ChannelGrid trunks sit in the gap above the layout, not on BusRail rails.
-                    let min_top = nodes.iter().map(|n| n.y).min().unwrap_or(0);
                     let track = i32::try_from(track_i).map_err(|_| RouteError::InvalidGraph)?;
                     min_top
                         .checked_sub(3)
@@ -1104,8 +1128,16 @@ pub fn layout_and_route(
                     let stub_layer = if p.y == esc.1 { base_layer } else { vert_layer };
                     push_seg(&mut buf, p.x, p.y, esc.0, esc.1, net.id, stub_layer, is_bus);
                     let chosen = match connect_escape_to_trunk(
-                        &mut buf, &obstacles, esc, trunk_y, net.id, base_layer, vert_layer, is_bus,
-                        layers, stub_layer,
+                        &mut buf,
+                        &obstacle_index,
+                        esc,
+                        trunk_y,
+                        net.id,
+                        base_layer,
+                        vert_layer,
+                        is_bus,
+                        layers,
+                        stub_layer,
                     ) {
                         Ok(x) => x,
                         Err(_) => {

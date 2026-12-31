@@ -1,6 +1,6 @@
 //! Deterministic Delaunay sleeve routing with obstacle exclusion and orthogonal repair.
 
-use alloc::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use alloc::collections::{BTreeMap, BinaryHeap};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
@@ -46,23 +46,36 @@ fn in_circumcircle(p: Pt2, a: Pt2, b: Pt2, c: Pt2) -> bool {
 pub struct CdtCache {
     pts: Vec<Pt2>,
     tris: Vec<Tri>,
-    edge_to_tris: BTreeMap<(usize, usize), Vec<usize>>,
+    // Ranges in triangle edge order, including all incident triangles on
+    // degenerate edges. This preserves the search's deterministic tie order.
+    edges: Vec<[core::ops::Range<usize>; 3]>,
+    incident: Vec<usize>,
 }
 
 impl CdtCache {
     pub fn build(points: &[Pt2]) -> Self {
         let (pts, tris) = bowyer_watson(points);
-        let mut edge_to_tris: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
+        let mut entries = Vec::with_capacity(tris.len() * 3);
         for (ti, t) in tris.iter().enumerate() {
-            for (u, v) in [(t.a, t.b), (t.b, t.c), (t.c, t.a)] {
-                let key = if u < v { (u, v) } else { (v, u) };
-                edge_to_tris.entry(key).or_default().push(ti);
+            for (slot, (u, v)) in [(t.a, t.b), (t.b, t.c), (t.c, t.a)].into_iter().enumerate() {
+                entries.push(((u.min(v), u.max(v)), ti, slot));
+            }
+        }
+        entries.sort_unstable();
+        let mut edges = vec![[0..0, 0..0, 0..0]; tris.len()];
+        let mut incident = Vec::with_capacity(entries.len());
+        for group in entries.chunk_by(|a, b| a.0 == b.0) {
+            let start = incident.len();
+            for &(_, ti, slot) in group {
+                edges[ti][slot] = start..start + group.len();
+                incident.push(ti);
             }
         }
         Self {
             pts,
             tris,
-            edge_to_tris,
+            edges,
+            incident,
         }
     }
 }
@@ -106,28 +119,30 @@ fn bowyer_watson(input: &[Pt2]) -> (Vec<Pt2>, Vec<Tri>) {
         c: s0 + 2,
     }];
 
-    let mut edge_count: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+    let mut edges = Vec::new();
+    let mut bad = Vec::new();
     for pi in 0..s0 {
         let p = pts[pi];
-        let mut bad: Vec<usize> = Vec::new();
+        bad.clear();
         for (ti, t) in tris.iter().enumerate() {
             if in_circumcircle(p, pts[t.a], pts[t.b], pts[t.c]) {
                 bad.push(ti);
             }
         }
-        edge_count.clear();
+        edges.clear();
         for &bi in &bad {
             let t = tris[bi];
             for (u, v) in [(t.a, t.b), (t.b, t.c), (t.c, t.a)] {
                 let key = if u < v { (u, v) } else { (v, u) };
-                *edge_count.entry(key).or_insert(0) += 1;
+                edges.push(key);
             }
         }
         for &bi in bad.iter().rev() {
             tris.swap_remove(bi);
         }
-        for (&(u, v), &cnt) in &edge_count {
-            if cnt == 1 {
+        edges.sort_unstable();
+        for group in edges.chunk_by(|a, b| a == b) {
+            if let &[(u, v)] = group {
                 tris.push(Tri { a: u, b: v, c: pi });
             }
         }
@@ -266,25 +281,17 @@ pub fn route_ortho_avoid(
     goal: (i32, i32),
     nodes: &[PlacedNode],
 ) -> Result<Vec<(i32, i32)>, RouteError> {
-    let mut xs: BTreeSet<i32> = BTreeSet::new();
-    let mut ys: BTreeSet<i32> = BTreeSet::new();
-    xs.insert(start.0);
-    xs.insert(goal.0);
-    ys.insert(start.1);
-    ys.insert(goal.1);
+    let mut xv = vec![start.0, goal.0];
+    let mut yv = vec![start.1, goal.1];
     for n in nodes {
         let (x0, y0, x1, y1) = crate::node_box(n);
-        xs.insert(clamp_i64_i32(x0 - 1));
-        xs.insert(clamp_i64_i32(x0));
-        xs.insert(clamp_i64_i32(x1));
-        xs.insert(clamp_i64_i32(x1 + 1));
-        ys.insert(clamp_i64_i32(y0 - 1));
-        ys.insert(clamp_i64_i32(y0));
-        ys.insert(clamp_i64_i32(y1));
-        ys.insert(clamp_i64_i32(y1 + 1));
+        xv.extend([x0 - 1, x0, x1, x1 + 1].map(clamp_i64_i32));
+        yv.extend([y0 - 1, y0, y1, y1 + 1].map(clamp_i64_i32));
     }
-    let xv: Vec<i32> = xs.into_iter().collect();
-    let yv: Vec<i32> = ys.into_iter().collect();
+    for axis in [&mut xv, &mut yv] {
+        axis.sort_unstable();
+        axis.dedup();
+    }
     let xi = |x: i32| xv.binary_search(&x).ok();
     let yi = |y: i32| yv.binary_search(&y).ok();
     let (Some(sx), Some(sy), Some(gx), Some(gy)) =
@@ -295,6 +302,10 @@ pub fn route_ortho_avoid(
 
     let cols = xv.len();
     let rows = yv.len();
+    // The obstacle grid can be quadratic. Keep sparse storage for this search.
+    if rows.checked_mul(cols).is_none() {
+        return checked_bbox_or_fail(start, goal, nodes);
+    }
     let idx = |x: usize, y: usize| y * cols + x;
     let mut prev: BTreeMap<usize, usize> = BTreeMap::new();
     let mut dist: BTreeMap<usize, i64> = BTreeMap::new();
@@ -430,11 +441,10 @@ fn triangle_strip(cache: &CdtCache, start_tri: usize, goal_tri: usize) -> Vec<us
     if cache.tris.is_empty() {
         return Vec::new();
     }
-    let mut prev: BTreeMap<usize, usize> = BTreeMap::new();
-    let mut dist: BTreeMap<usize, i64> = BTreeMap::new();
+    let mut prev = vec![usize::MAX; cache.tris.len()];
+    let mut dist = vec![i64::MAX; cache.tris.len()];
     let mut heap = BinaryHeap::new();
-    dist.insert(start_tri, 0);
-    prev.insert(start_tri, usize::MAX);
+    dist[start_tri] = 0;
     heap.push(HeapState {
         cost: 0,
         idx: start_tri,
@@ -443,33 +453,29 @@ fn triangle_strip(cache: &CdtCache, start_tri: usize, goal_tri: usize) -> Vec<us
         if cur == goal_tri {
             break;
         }
-        if dist.get(&cur).copied().unwrap_or(i64::MAX) < cost {
+        if dist[cur] < cost {
             continue;
         }
-        let t = cache.tris[cur];
         let c0 = tri_centroid(cache, cur);
-        for (u, v) in [(t.a, t.b), (t.b, t.c), (t.c, t.a)] {
-            let key = if u < v { (u, v) } else { (v, u) };
-            if let Some(adj) = cache.edge_to_tris.get(&key) {
-                for &nxt in adj {
-                    if nxt == cur {
-                        continue;
-                    }
-                    let step = dist2(c0, tri_centroid(cache, nxt)).max(1);
-                    let next = cost.saturating_add(step);
-                    if next < dist.get(&nxt).copied().unwrap_or(i64::MAX) {
-                        dist.insert(nxt, next);
-                        prev.insert(nxt, cur);
-                        heap.push(HeapState {
-                            cost: next,
-                            idx: nxt,
-                        });
-                    }
+        for edge in &cache.edges[cur] {
+            for &nxt in &cache.incident[edge.clone()] {
+                if nxt == cur {
+                    continue;
+                }
+                let step = dist2(c0, tri_centroid(cache, nxt)).max(1);
+                let next = cost.saturating_add(step);
+                if next < dist[nxt] {
+                    dist[nxt] = next;
+                    prev[nxt] = cur;
+                    heap.push(HeapState {
+                        cost: next,
+                        idx: nxt,
+                    });
                 }
             }
         }
     }
-    if !prev.contains_key(&goal_tri) {
+    if dist[goal_tri] == i64::MAX {
         return Vec::new();
     }
     let mut chain = Vec::new();
@@ -479,7 +485,7 @@ fn triangle_strip(cache: &CdtCache, start_tri: usize, goal_tri: usize) -> Vec<us
         if cur == start_tri {
             break;
         }
-        cur = prev[&cur];
+        cur = prev[cur];
     }
     chain.reverse();
     chain

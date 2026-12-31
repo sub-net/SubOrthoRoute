@@ -70,3 +70,31 @@ fn interval_overlap_parity() {
         );
     }
 }
+
+#[test]
+fn interval_masks_and_sweep_preserve_strict_endpoints_and_net_ids() {
+    let list: Vec<_> = (0..1025)
+        .map(|i| {
+            let a = i % 31 - 15;
+            let (lo, hi) = match i % 11 {
+                0 => (i32::MIN, i32::MAX),
+                1 => (a, a),
+                2 => (a + 1, a),
+                _ => (a, a + i % 13),
+            };
+            (
+                lo,
+                hi,
+                [u32::MAX, 0, 1, 0x8000_0000][i as usize % 4],
+                (i % 9 == 0) as u8,
+            )
+        })
+        .collect();
+    for n in [15, 16, 31, 33, 64, 129, 512, 513, 1025] {
+        assert_eq!(
+            count_illegal_interval_overlaps(&list[..n]),
+            count_illegal_interval_overlaps_scalar(&list[..n]),
+            "n={n}"
+        );
+    }
+}

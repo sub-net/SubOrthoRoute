@@ -37,10 +37,6 @@ impl UnionFind {
     }
 }
 
-fn node_interior_hit(n: &crate::PlacedNode, x0: i32, y0: i32, x1: i32, y1: i32) -> bool {
-    crate::wire_hits_node_interior(n, x0, y0, x1, y1)
-}
-
 fn node_id_index(nodes: &[crate::PlacedNode]) -> BTreeMap<u32, usize> {
     nodes.iter().enumerate().map(|(i, n)| (n.id, i)).collect()
 }
@@ -61,7 +57,7 @@ fn parent_index_vec(
         .collect()
 }
 
-/// O(N) check: `id != u32::MAX`, unique IDs, no self-parent, no dangling parent, no cycles.
+/// Check: `id != u32::MAX`, unique IDs, no self-parent, no dangling parent, no cycles.
 fn hierarchy_pairs_are_valid(
     n: usize,
     id_at: impl Fn(usize) -> u32,
@@ -70,15 +66,12 @@ fn hierarchy_pairs_are_valid(
     if n == 0 {
         return true;
     }
-    let mut id_to_idx: BTreeMap<u32, usize> = BTreeMap::new();
-    for i in 0..n {
-        let id = id_at(i);
-        if id == u32::MAX {
-            return false;
-        }
-        if id_to_idx.insert(id, i).is_some() {
-            return false;
-        }
+    let id_to_idx = IdIndex::new((0..n).map(&id_at));
+    if id_to_idx.duplicates() != 0 || id_to_idx.0.last().is_some_and(|e| e.0 == u32::MAX) {
+        return false;
+    }
+    if (0..n).all(|i| parent_at(i) == u32::MAX) {
+        return true;
     }
     let mut parent_idx = vec![None; n];
     for (i, slot) in parent_idx.iter_mut().enumerate() {
@@ -90,7 +83,7 @@ fn hierarchy_pairs_are_valid(
         if parent_id == id {
             return false;
         }
-        let Some(&p) = id_to_idx.get(&parent_id) else {
+        let Some(p) = id_to_idx.first(parent_id) else {
             return false;
         };
         *slot = Some(p);
@@ -130,7 +123,7 @@ fn hierarchy_pairs_are_valid(
     true
 }
 
-/// O(N) check: `id != u32::MAX`, unique IDs, no self-parent, no dangling parent, no cycles.
+/// Check: `id != u32::MAX`, unique IDs, no self-parent, no dangling parent, no cycles.
 pub(crate) fn placed_hierarchy_is_valid(nodes: &[crate::PlacedNode]) -> bool {
     hierarchy_pairs_are_valid(nodes.len(), |i| nodes[i].id, |i| nodes[i].parent_id)
 }
@@ -179,7 +172,9 @@ pub(crate) fn routed_geometry_error(
     if covered.iter().any(|&c| !c) {
         return Some(crate::RouteError::InvalidGeometry);
     }
-    let net_ids: BTreeSet<u32> = nets.iter().map(|n| n.net_id).collect();
+    // The coverage pass already checked the owning net for every segment.
+    let mut net_ids: Vec<_> = nets.iter().map(|n| n.net_id).collect();
+    net_ids.sort_unstable();
     for s in segments {
         if s.x0 != s.x1 && s.y0 != s.y1 {
             return Some(crate::RouteError::InvalidGeometry);
@@ -187,15 +182,12 @@ pub(crate) fn routed_geometry_error(
         if s.layer >= layer_count {
             return Some(crate::RouteError::InvalidLayerCount);
         }
-        if !net_ids.contains(&s.net_id) {
-            return Some(crate::RouteError::InvalidGeometry);
-        }
     }
     for v in vias {
         if v.from_layer >= layer_count || v.to_layer >= layer_count {
             return Some(crate::RouteError::InvalidLayerCount);
         }
-        if !net_ids.contains(&v.net_id) {
+        if net_ids.binary_search(&v.net_id).is_err() {
             return Some(crate::RouteError::InvalidGeometry);
         }
     }
@@ -218,208 +210,161 @@ fn port_attached_to_node(node: &crate::PlacedNode, port: &crate::PlacedPort) -> 
     }
 }
 
-/// O(N + P) port ownership, uniqueness, side, and geometric attachment check.
-/// Returns `(ok, offending_count)`.
-fn ports_and_nets_agree(graph: &PortGraph, diagram: &RoutedDiagram) -> (bool, usize) {
-    let mut bad = 0usize;
-    let mut ok = true;
+/// Sorting by original position as a secondary key keeps duplicate-ID
+/// diagnostics deterministic, even for malformed inputs.
+struct IdIndex(Vec<(u32, usize)>);
 
-    let mut graph_port_ids = BTreeSet::new();
-    for p in &graph.ports {
-        if !graph_port_ids.insert(p.id) {
-            ok = false;
-            bad += 1;
-        }
-    }
-    let mut diagram_port_ids = BTreeSet::new();
-    for p in &diagram.ports {
-        if !diagram_port_ids.insert(p.id) {
-            ok = false;
-            bad += 1;
-        }
-    }
-    if diagram.ports.len() != graph.ports.len() {
-        ok = false;
-        bad += 1;
+impl IdIndex {
+    fn new(ids: impl Iterator<Item = u32>) -> Self {
+        let mut entries: Vec<_> = ids.enumerate().map(|(i, id)| (id, i)).collect();
+        entries.sort_unstable();
+        Self(entries)
     }
 
-    let mut diagram_ports: BTreeMap<u32, &crate::PlacedPort> = BTreeMap::new();
-    for p in &diagram.ports {
-        diagram_ports.entry(p.id).or_insert(p);
-    }
-    let mut diagram_nodes: BTreeMap<u32, &crate::PlacedNode> = BTreeMap::new();
-    for n in &diagram.nodes {
-        diagram_nodes.entry(n.id).or_insert(n);
+    fn duplicates(&self) -> usize {
+        self.0.windows(2).filter(|w| w[0].0 == w[1].0).count()
     }
 
+    fn first(&self, id: u32) -> Option<usize> {
+        let i = self.0.partition_point(|e| e.0 < id);
+        self.0.get(i).filter(|e| e.0 == id).map(|e| e.1)
+    }
+
+    fn last(&self, id: u32) -> Option<usize> {
+        let end = self.0.partition_point(|e| e.0 <= id);
+        self.0[..end].last().filter(|e| e.0 == id).map(|e| e.1)
+    }
+}
+
+fn port_errors(
+    graph: &PortGraph,
+    diagram: &RoutedDiagram,
+    expected: &IdIndex,
+    placed: &IdIndex,
+) -> usize {
+    let nodes = IdIndex::new(diagram.nodes.iter().map(|n| n.id));
+    let mut bad = expected.duplicates()
+        + placed.duplicates()
+        + usize::from(diagram.ports.len() != graph.ports.len());
     for gp in &graph.ports {
-        match diagram_ports.get(&gp.id) {
-            Some(dp) if dp.node_id == gp.node_id && dp.side == gp.side => {
-                if !diagram_nodes.contains_key(&gp.node_id) {
-                    ok = false;
-                    bad += 1;
-                }
-            }
-            _ => {
-                ok = false;
-                bad += 1;
-            }
-        }
+        let matches = placed.first(gp.id).is_some_and(|i| {
+            let dp = &diagram.ports[i];
+            dp.node_id == gp.node_id && dp.side == gp.side && nodes.first(gp.node_id).is_some()
+        });
+        bad += usize::from(!matches);
     }
-
     for p in &diagram.ports {
-        let Some(node) = diagram_nodes.get(&p.node_id) else {
-            ok = false;
+        let attached = nodes
+            .first(p.node_id)
+            .is_some_and(|i| port_attached_to_node(&diagram.nodes[i], p));
+        bad += usize::from(!attached);
+    }
+    bad
+}
+
+/// Count repeats within a net and across all nets separately. A short
+/// requires distinct net IDs, even if a directory entry is duplicated.
+fn membership_errors<'a>(
+    nets: impl Iterator<Item = (u32, &'a [u32])>,
+    ports: &IdIndex,
+) -> (usize, usize) {
+    let mut owners = Vec::new();
+    let mut bad = 0;
+    for (ordinal, (id, members)) in nets.enumerate() {
+        bad += usize::from(members.len() < 2);
+        owners.extend(members.iter().map(|&pid| (pid, id, ordinal)));
+    }
+    owners.sort_unstable();
+    let mut shared = 0;
+    for group in owners.chunk_by(|a, b| a.0 == b.0) {
+        if ports.first(group[0].0).is_none() {
+            bad += group.len();
+        }
+        bad += group.len() - 1;
+        bad += group.windows(2).filter(|w| w[0].2 == w[1].2).count();
+        shared += usize::from(group[0].1 != group[group.len() - 1].1);
+    }
+    (bad, shared)
+}
+
+fn net_errors(
+    graph: &PortGraph,
+    diagram: &RoutedDiagram,
+    expected: &IdIndex,
+    placed: &IdIndex,
+) -> (usize, usize) {
+    let (a, shared_a) = membership_errors(
+        graph.nets.iter().map(|n| (n.id, n.port_ids.as_slice())),
+        expected,
+    );
+    let (b, shared_b) = membership_errors(
+        diagram
+            .nets
+            .iter()
+            .map(|n| (n.net_id, n.port_ids.as_slice())),
+        placed,
+    );
+    let nets = IdIndex::new(diagram.nets.iter().map(|n| n.net_id));
+    let mut bad =
+        a + b + nets.duplicates() + IdIndex::new(graph.nets.iter().map(|n| n.id)).duplicates();
+    bad += usize::from(graph.nets.len() != diagram.nets.len());
+    for n in &diagram.nets {
+        bad += usize::from(n.layer >= diagram.layer_count);
+        bad += usize::from(
+            n.seg_start
+                .checked_add(n.seg_count)
+                .is_none_or(|end| end as usize > diagram.segments.len()),
+        );
+    }
+    let mut lhs = Vec::new();
+    let mut rhs = Vec::new();
+    for n in &graph.nets {
+        let Some(i) = nets.first(n.id) else {
             bad += 1;
             continue;
         };
-        if !port_attached_to_node(node, p) {
-            ok = false;
-            bad += 1;
+        let actual = &diagram.nets[i].port_ids;
+        if actual != &n.port_ids {
+            lhs.clone_from(&n.port_ids);
+            rhs.clone_from(actual);
+            for ids in [&mut lhs, &mut rhs] {
+                ids.sort_unstable();
+                ids.dedup();
+            }
+            bad += usize::from(lhs != rhs);
         }
     }
-
-    (ok, bad)
-}
-
-/// Validate `graph.nets` and `diagram.nets`, then require exact membership agreement.
-/// Returns `(ok, offending_count)`.
-fn nets_agree(graph: &PortGraph, diagram: &RoutedDiagram) -> (bool, usize) {
-    let mut bad = 0usize;
-    let mut ok = true;
-
-    let graph_port_ids: BTreeSet<u32> = graph.ports.iter().map(|p| p.id).collect();
-    let diagram_port_ids: BTreeSet<u32> = diagram.ports.iter().map(|p| p.id).collect();
-
-    let mut graph_net_ids = BTreeSet::new();
-    let mut graph_all_net_ports = BTreeSet::new();
-    for net in &graph.nets {
-        if !graph_net_ids.insert(net.id) {
-            ok = false;
-            bad += 1;
-        }
-        if net.port_ids.len() < 2 {
-            ok = false;
-            bad += 1;
-        }
-        let mut seen = BTreeSet::new();
-        for &pid in &net.port_ids {
-            if !graph_port_ids.contains(&pid) {
-                ok = false;
-                bad += 1;
-            }
-            if !seen.insert(pid) {
-                ok = false;
-                bad += 1;
-            }
-            if !graph_all_net_ports.insert(pid) {
-                ok = false;
-                bad += 1;
-            }
-        }
-    }
-
-    let mut diagram_net_ids = BTreeSet::new();
-    let mut diagram_all_net_ports = BTreeSet::new();
-    let mut diagram_members: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
-    for net in &diagram.nets {
-        if !diagram_net_ids.insert(net.net_id) {
-            ok = false;
-            bad += 1;
-        }
-        if net.port_ids.len() < 2 {
-            ok = false;
-            bad += 1;
-        }
-        if net.layer >= diagram.layer_count {
-            ok = false;
-            bad += 1;
-        }
-        match net.seg_start.checked_add(net.seg_count) {
-            Some(end) if (end as usize) <= diagram.segments.len() => {}
-            _ => {
-                ok = false;
-                bad += 1;
-            }
-        }
-        let mut seen = BTreeSet::new();
-        for &pid in &net.port_ids {
-            if !diagram_port_ids.contains(&pid) {
-                ok = false;
-                bad += 1;
-            }
-            if !seen.insert(pid) {
-                ok = false;
-                bad += 1;
-            }
-            if !diagram_all_net_ports.insert(pid) {
-                ok = false;
-                bad += 1;
-            }
-        }
-        diagram_members.entry(net.net_id).or_insert(seen);
-    }
-
-    if diagram.nets.len() != graph.nets.len() {
-        ok = false;
-        bad += 1;
-    }
-    for net in &graph.nets {
-        match diagram_members.get(&net.id) {
-            Some(members) => {
-                let expected: BTreeSet<u32> = net.port_ids.iter().copied().collect();
-                if members != &expected {
-                    ok = false;
-                    bad += 1;
-                }
-            }
-            None => {
-                ok = false;
-                bad += 1;
-            }
-        }
-    }
-
-    (ok, bad)
+    (bad, shared_a.max(shared_b))
 }
 
 fn graph_diagram_parents_agree(graph: &PortGraph, diagram: &RoutedDiagram) -> bool {
     if diagram.nodes.len() != graph.nodes.len() {
         return false;
     }
-    let mut graph_parents: BTreeMap<u32, u32> = BTreeMap::new();
-    for node in &graph.nodes {
-        if graph_parents.insert(node.id, node.parent_id).is_some() {
-            return false;
-        }
-    }
-    for node in &diagram.nodes {
-        match graph_parents.get(&node.id) {
-            Some(&parent_id) if parent_id == node.parent_id => {}
-            _ => return false,
-        }
-    }
-    true
+    let ids = IdIndex::new(graph.nodes.iter().map(|n| n.id));
+    diagram.nodes.iter().all(|n| {
+        ids.first(n.id)
+            .is_some_and(|i| graph.nodes[i].parent_id == n.parent_id)
+    })
 }
 
 /// Positive node sizes, and placed sizes at least as large as the original graph.
 /// Returns `(ok, offending_count)`.
 fn node_sizes_agree(graph: &PortGraph, diagram: &RoutedDiagram) -> (bool, usize) {
     let mut bad = 0usize;
-    let mut specs: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
+    let specs = IdIndex::new(graph.nodes.iter().map(|n| n.id));
     for spec in &graph.nodes {
         if spec.width == 0 || spec.height == 0 {
             bad += 1;
         }
-        specs.entry(spec.id).or_insert((spec.width, spec.height));
     }
     for placed in &diagram.nodes {
         if placed.w == 0 || placed.h == 0 {
             bad += 1;
             continue;
         }
-        if let Some(&(width, height)) = specs.get(&placed.id) {
-            if placed.w < width || placed.h < height {
+        if let Some(i) = specs.first(placed.id) {
+            if placed.w < graph.nodes[i].width || placed.h < graph.nodes[i].height {
                 bad += 1;
             }
         }
@@ -427,11 +372,8 @@ fn node_sizes_agree(graph: &PortGraph, diagram: &RoutedDiagram) -> (bool, usize)
     (bad == 0, bad)
 }
 
-fn is_parent_flags(parent_idx: &[Option<usize>], hierarchy_ok: bool) -> Vec<bool> {
+fn is_parent_flags(parent_idx: &[Option<usize>]) -> Vec<bool> {
     let mut is_parent = vec![false; parent_idx.len()];
-    if !hierarchy_ok {
-        return is_parent;
-    }
     for p in parent_idx.iter().flatten() {
         is_parent[*p] = true;
     }
@@ -496,7 +438,34 @@ fn count_node_overlaps(diagram: &RoutedDiagram, hierarchy_ok: bool) -> usize {
     let hierarchical = diagram.nodes.iter().any(|node| node.parent_id != u32::MAX);
     let overflow = diagram.nodes.iter().any(|node| !node_aabb_fits_i32(node));
     if hierarchy_ok && !hierarchical && !overflow {
-        return count_node_overlaps_simd(diagram);
+        if n <= 256 {
+            return count_node_overlaps_simd(diagram);
+        }
+        // Sweep across the wider spread of starts for large, sparse layouts.
+        let mut nodes: Vec<_> = diagram.nodes.iter().collect();
+        let spread = |f: fn(&crate::PlacedNode) -> i32| {
+            let mut min = i32::MAX;
+            let mut max = i32::MIN;
+            for n in &nodes {
+                min = min.min(f(n));
+                max = max.max(f(n));
+            }
+            max.abs_diff(min)
+        };
+        let by_x = spread(|n| n.x) >= spread(|n| n.y);
+        let start = |n: &crate::PlacedNode| if by_x { n.x } else { n.y };
+        nodes.sort_unstable_by_key(|n| start(n));
+        let mut count = 0;
+        for (i, &a) in nodes.iter().enumerate() {
+            let end = i64::from(start(a)) + i64::from(if by_x { a.w } else { a.h });
+            for &b in &nodes[i + 1..] {
+                if i64::from(start(b)) >= end {
+                    break;
+                }
+                count += usize::from(aabb_overlap_nodes(a, b));
+            }
+        }
+        return count;
     }
     let id_to_idx = node_id_index(&diagram.nodes);
     let parent_idx = parent_index_vec(&diagram.nodes, &id_to_idx);
@@ -523,54 +492,54 @@ fn count_node_overlaps(diagram: &RoutedDiagram, hierarchy_ok: bool) -> usize {
     overlaps
 }
 
-type IntervalItem = (i32, i32, u32, u8);
-type IntervalGroups = BTreeMap<(i32, u8), Vec<IntervalItem>>;
-
 fn count_illegal_shared(diagram: &RoutedDiagram) -> usize {
-    let mut groups_h: IntervalGroups = BTreeMap::new();
-    let mut groups_v: IntervalGroups = BTreeMap::new();
+    let mut spans = Vec::new();
     for s in &diagram.segments {
-        if s.x0 != s.x1 && s.y0 != s.y1 {
+        if s.flags & 1 != 0 {
             continue;
         }
-        if s.y0 == s.y1 {
-            let (lo, hi) = (s.x0.min(s.x1), s.x0.max(s.x1));
-            groups_h
-                .entry((s.y0, s.layer))
-                .or_default()
-                .push((lo, hi, s.net_id, s.flags));
+        let (line, a, b) = if s.y0 == s.y1 {
+            ((s.layer, false, s.y0), s.x0, s.x1)
+        } else if s.x0 == s.x1 {
+            ((s.layer, true, s.x0), s.y0, s.y1)
         } else {
-            let (lo, hi) = (s.y0.min(s.y1), s.y0.max(s.y1));
-            groups_v
-                .entry((s.x0, s.layer))
-                .or_default()
-                .push((lo, hi, s.net_id, s.flags));
+            continue;
+        };
+        if a != b {
+            spans.push((line, (a.min(b), a.max(b), s.net_id, s.flags)));
         }
     }
-    let mut illegal = 0usize;
-    for list in groups_h.values().chain(groups_v.values()) {
-        illegal += simd::count_illegal_interval_overlaps(list);
+    spans.sort_unstable_by_key(|s| s.0);
+    let mut scratch = Vec::new();
+    let mut illegal = 0;
+    for group in spans.chunk_by(|a, b| a.0 == b.0) {
+        if group.len() > 1 {
+            scratch.clear();
+            scratch.extend(group.iter().map(|s| s.1));
+            illegal += simd::count_illegal_interval_overlaps(&scratch);
+        }
     }
     illegal
 }
 
 fn count_wire_node_hits(diagram: &RoutedDiagram, hierarchy_ok: bool) -> usize {
-    let id_to_idx = node_id_index(&diagram.nodes);
-    let parent_idx = parent_index_vec(&diagram.nodes, &id_to_idx);
-    let is_parent = is_parent_flags(&parent_idx, hierarchy_ok);
-    let mut hits = 0usize;
-    for s in &diagram.segments {
-        for (i, n) in diagram.nodes.iter().enumerate() {
-            // Parent containers are not solid. Child interiors still count.
-            if is_parent[i] {
-                continue;
-            }
-            if node_interior_hit(n, s.x0, s.y0, s.x1, s.y1) {
-                hits += 1;
-            }
-        }
-    }
-    hits
+    let nodes = &diagram.nodes;
+    let parents = if hierarchy_ok && nodes.iter().any(|n| n.parent_id != u32::MAX) {
+        is_parent_flags(&parent_index_vec(nodes, &node_id_index(nodes)))
+    } else {
+        Vec::new()
+    };
+    let obstacles = crate::Obstacles::new(
+        nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, n)| (parents.is_empty() || !parents[i]).then_some(n)),
+    );
+    diagram
+        .segments
+        .iter()
+        .map(|s| obstacles.hits(s.x0, s.y0, s.x1, s.y1).count())
+        .sum()
 }
 
 /// Rebuild a `PortGraph` from decoded geometry and serialized net memberships.
@@ -612,134 +581,178 @@ pub fn reconstruct_graph(diagram: &RoutedDiagram) -> PortGraph {
     PortGraph { nodes, ports, nets }
 }
 
-fn insert_endpoint(point_id: &mut BTreeMap<(i32, i32, u8), usize>, pt: (i32, i32, u8)) -> usize {
-    if let Some(&id) = point_id.get(&pt) {
-        id
+/// One union-find vertex per conductor. A via joins its two endpoint layers,
+/// never the intermediate layers. A point is a closed horizontal span of length zero.
+#[derive(Clone, Copy)]
+struct Span {
+    layer: u8,
+    line: i32,
+    lo: i32,
+    hi: i32,
+    id: usize,
+}
+
+fn merge_collinear(spans: &mut Vec<Span>, uf: &mut UnionFind) {
+    spans.sort_unstable_by_key(|s| (s.layer, s.line, s.lo));
+    let mut len = 0;
+    for i in 0..spans.len() {
+        let s = spans[i];
+        if len != 0 {
+            let prev = &mut spans[len - 1];
+            if (s.layer, s.line) == (prev.layer, prev.line) && s.lo <= prev.hi {
+                uf.union(prev.id, s.id);
+                prev.hi = prev.hi.max(s.hi);
+                continue;
+            }
+        }
+        spans[len] = s;
+        len += 1;
+    }
+    spans.truncate(len);
+}
+
+/// Sweep by increasing y. Leaves in x order store the high end of each vertical reached
+/// so far. A subtree with max < y cannot cross this horizontal, even at an end.
+fn crossings(h: &[Span], v: &[Span], uf: &mut UnionFind) {
+    if h.is_empty() || v.is_empty() {
+        return;
+    }
+    // Via-only layers need just a predecessor lookup on the merged columns.
+    if h.iter().all(|s| s.lo == s.hi) {
+        for p in h {
+            let end = v.partition_point(|s| (s.line, s.lo) <= (p.lo, p.line));
+            if let Some(s) = v[..end].last() {
+                if s.line == p.lo && s.hi >= p.line {
+                    uf.union(p.id, s.id);
+                }
+            }
+        }
+        return;
+    }
+
+    let mut starts: Vec<_> = (0..v.len()).collect();
+    starts.sort_unstable_by_key(|&i| v[i].lo);
+    let mut starts = starts.into_iter().peekable();
+    let size = v.len().next_power_of_two();
+    let mut tops = vec![i64::MIN; 2 * size];
+    for row in h {
+        while let Some(i) = starts.next_if(|&i| v[i].lo <= row.line) {
+            let mut k = size + i;
+            let top = i64::from(v[i].hi);
+            while k != 0 && tops[k] < top {
+                tops[k] = top;
+                k /= 2;
+            }
+        }
+        let mut left = size + v.partition_point(|s| s.line < row.lo);
+        let right = size + v.partition_point(|s| s.line <= row.hi);
+        // Skip entire expired subtrees, then descend to the next active leaf.
+        while left < right {
+            let mut k = left;
+            while k & 1 == 0 {
+                k /= 2;
+            }
+            if tops[k] < i64::from(row.line) {
+                left += 1 << left.trailing_zeros();
+                continue;
+            }
+            while k < size {
+                k *= 2;
+                if tops[k] < i64::from(row.line) {
+                    k += 1;
+                }
+            }
+            if k >= right {
+                break;
+            }
+            uf.union(row.id, v[k - size].id);
+            left = k + 1;
+        }
+    }
+}
+
+fn build_geom_conn(diagram: &RoutedDiagram, ids: &[usize]) -> UnionFind {
+    let mut uf = UnionFind::new(ids.len());
+    let mut horiz = Vec::with_capacity(ids.len());
+    let mut vert = Vec::new();
+    for (id, &index) in ids.iter().enumerate() {
+        let point = |x, y, layer| Span {
+            layer,
+            line: y,
+            lo: x,
+            hi: x,
+            id,
+        };
+        if let Some(s) = diagram.segments.get(index) {
+            let layer = s.layer;
+            if s.y0 == s.y1 {
+                horiz.push(Span {
+                    layer,
+                    line: s.y0,
+                    lo: s.x0.min(s.x1),
+                    hi: s.x0.max(s.x1),
+                    id,
+                });
+            } else if s.x0 == s.x1 {
+                vert.push(Span {
+                    layer,
+                    line: s.x0,
+                    lo: s.y0.min(s.y1),
+                    hi: s.y0.max(s.y1),
+                    id,
+                });
+            } else {
+                // Invalid diagonals still join their endpoints for diagnostics.
+                horiz.push(point(s.x0, s.y0, layer));
+                horiz.push(point(s.x1, s.y1, layer));
+            }
+        } else {
+            let v = &diagram.vias[index - diagram.segments.len()];
+            horiz.push(point(v.x, v.y, v.from_layer));
+            horiz.push(point(v.x, v.y, v.to_layer));
+        }
+    }
+    merge_collinear(&mut horiz, &mut uf);
+    merge_collinear(&mut vert, &mut uf);
+    let mut cols = vert.as_slice();
+    for rows in horiz.chunk_by(|a, b| a.layer == b.layer) {
+        let layer = rows[0].layer;
+        cols = &cols[cols.partition_point(|s| s.layer < layer)..];
+        let end = cols.partition_point(|s| s.layer == layer);
+        crossings(rows, &cols[..end], &mut uf);
+        cols = &cols[end..];
+    }
+    uf
+}
+
+fn conductor_net(d: &RoutedDiagram, i: usize) -> u32 {
+    if let Some(s) = d.segments.get(i) {
+        s.net_id
     } else {
-        let id = point_id.len();
-        point_id.insert(pt, id);
-        id
+        d.vias[i - d.segments.len()].net_id
     }
 }
 
-/// Geometry Union-Find over segment endpoints and via endpoints only.
-///
-/// Crossing intersection points are never inserted. Same-layer perpendicular
-/// crossings union the two segment endpoint ids directly.
-fn build_geom_conn(
-    segments: &[crate::WireSegment],
-    vias: &[crate::Via],
-) -> (BTreeMap<(i32, i32, u8), usize>, UnionFind) {
-    let mut point_id: BTreeMap<(i32, i32, u8), usize> = BTreeMap::new();
-    for s in segments {
-        insert_endpoint(&mut point_id, (s.x0, s.y0, s.layer));
-        insert_endpoint(&mut point_id, (s.x1, s.y1, s.layer));
-    }
-    for v in vias {
-        insert_endpoint(&mut point_id, (v.x, v.y, v.from_layer));
-        insert_endpoint(&mut point_id, (v.x, v.y, v.to_layer));
-    }
-
-    let mut uf = UnionFind::new(point_id.len());
-    for s in segments {
-        let a = point_id[&(s.x0, s.y0, s.layer)];
-        let b = point_id[&(s.x1, s.y1, s.layer)];
-        uf.union(a, b);
-    }
-    for v in vias {
-        let a = point_id[&(v.x, v.y, v.from_layer)];
-        let b = point_id[&(v.x, v.y, v.to_layer)];
-        uf.union(a, b);
-    }
-
-    let mut pts_on_h: BTreeMap<(i32, u8), Vec<(i32, usize)>> = BTreeMap::new();
-    let mut pts_on_v: BTreeMap<(i32, u8), Vec<(i32, usize)>> = BTreeMap::new();
-    for (&(px, py, pl), &id) in &point_id {
-        pts_on_h.entry((py, pl)).or_default().push((px, id));
-        pts_on_v.entry((px, pl)).or_default().push((py, id));
-    }
-    for s in segments {
-        let seg_pt = point_id[&(s.x0, s.y0, s.layer)];
-        if s.y0 == s.y1 {
-            let (x0, x1) = (s.x0.min(s.x1), s.x0.max(s.x1));
-            if let Some(list) = pts_on_h.get(&(s.y0, s.layer)) {
-                for &(px, id) in list {
-                    if px >= x0 && px <= x1 {
-                        uf.union(seg_pt, id);
-                    }
-                }
-            }
-        } else if s.x0 == s.x1 {
-            let (y0, y1) = (s.y0.min(s.y1), s.y0.max(s.y1));
-            if let Some(list) = pts_on_v.get(&(s.x0, s.layer)) {
-                for &(py, id) in list {
-                    if py >= y0 && py <= y1 {
-                        uf.union(seg_pt, id);
-                    }
-                }
-            }
+fn owned_port_roots(
+    d: &RoutedDiagram,
+    ids: &[usize],
+    roots: &[usize],
+    x: i32,
+    y: i32,
+    out: &mut Vec<usize>,
+) {
+    for (&i, &root) in ids.iter().zip(roots) {
+        let touches = if let Some(s) = d.segments.get(i) {
+            s.layer < d.layer_count && segment_covers_xy(s, x, y)
+        } else {
+            let v = &d.vias[i - d.segments.len()];
+            v.x == x && v.y == y && v.from_layer.min(v.to_layer) < d.layer_count
+        };
+        if touches && !out.contains(&root) {
+            out.push(root);
         }
     }
-
-    let mut horiz: Vec<(i32, i32, i32, u8, usize)> = Vec::new();
-    let mut vert: Vec<(i32, i32, i32, u8, usize)> = Vec::new();
-    for s in segments {
-        if s.y0 == s.y1 && s.x0 != s.x1 {
-            let (hx0, hx1) = (s.x0.min(s.x1), s.x0.max(s.x1));
-            horiz.push((hx0, hx1, s.y0, s.layer, point_id[&(s.x0, s.y0, s.layer)]));
-        } else if s.x0 == s.x1 && s.y0 != s.y1 {
-            let (vy0, vy1) = (s.y0.min(s.y1), s.y0.max(s.y1));
-            vert.push((vy0, vy1, s.x0, s.layer, point_id[&(s.x0, s.y0, s.layer)]));
-        }
-    }
-    for &(hx0, hx1, hy, h_layer, h_ep_id) in &horiz {
-        for &(vy0, vy1, vx, v_layer, v_ep_id) in &vert {
-            if h_layer == v_layer && vx >= hx0 && vx <= hx1 && hy >= vy0 && hy <= vy1 {
-                uf.union(h_ep_id, v_ep_id);
-            }
-        }
-    }
-
-    (point_id, uf)
-}
-
-fn net_owned_geometry(
-    diagram: &RoutedDiagram,
-    net_id: u32,
-    segs_by_net: &BTreeMap<u32, Vec<usize>>,
-    vias_by_net: &BTreeMap<u32, Vec<usize>>,
-) -> (Vec<crate::WireSegment>, Vec<crate::Via>) {
-    let mut segs = Vec::new();
-    if let Some(list) = segs_by_net.get(&net_id) {
-        segs.extend(list.iter().map(|&i| diagram.segments[i]));
-    }
-    let mut vias = Vec::new();
-    if let Some(list) = vias_by_net.get(&net_id) {
-        vias.extend(list.iter().map(|&i| diagram.vias[i]));
-    }
-    (segs, vias)
-}
-
-/// Connectivity of one net using only segments and vias that declare `net_id`.
-fn own_net_missing(
-    diagram: &RoutedDiagram,
-    net_id: u32,
-    port_ids: &[u32],
-    port_xy: &BTreeMap<u32, (i32, i32)>,
-    segs_by_net: &BTreeMap<u32, Vec<usize>>,
-    vias_by_net: &BTreeMap<u32, Vec<usize>>,
-) -> usize {
-    let (segs, vias) = net_owned_geometry(diagram, net_id, segs_by_net, vias_by_net);
-    let (point_id, mut uf) = build_geom_conn(&segs, &vias);
-    own_port_missing(
-        diagram.layer_count,
-        port_ids,
-        port_xy,
-        &segs,
-        &vias,
-        &point_id,
-        &mut uf,
-    )
+    out.sort_unstable();
 }
 
 fn segment_covers_xy(s: &crate::WireSegment, x: i32, y: i32) -> bool {
@@ -750,110 +763,6 @@ fn segment_covers_xy(s: &crate::WireSegment, x: i32, y: i32) -> bool {
     } else {
         false
     }
-}
-
-fn owned_layer_root(
-    segs: &[crate::WireSegment],
-    vias: &[crate::Via],
-    point_id: &BTreeMap<(i32, i32, u8), usize>,
-    uf: &mut UnionFind,
-    pt: (i32, i32, u8),
-) -> Option<usize> {
-    let (x, y, layer) = pt;
-    let mut touches = false;
-    let mut interior_root = None;
-    for s in segs {
-        if s.layer == layer && segment_covers_xy(s, x, y) {
-            touches = true;
-            if interior_root.is_none() {
-                interior_root = point_id.get(&(s.x0, s.y0, s.layer)).copied();
-            }
-        }
-    }
-    if !touches {
-        for v in vias {
-            if v.x == x && v.y == y && (v.from_layer == layer || v.to_layer == layer) {
-                touches = true;
-                break;
-            }
-        }
-    }
-    if !touches {
-        return None;
-    }
-    if let Some(&id) = point_id.get(&pt) {
-        return Some(uf.find(id));
-    }
-    interior_root.map(|id| uf.find(id))
-}
-
-/// Roots of every layer on which this net's own wires or vias touch `(x, y)`.
-fn owned_port_roots(
-    layer_count: u8,
-    segs: &[crate::WireSegment],
-    vias: &[crate::Via],
-    point_id: &BTreeMap<(i32, i32, u8), usize>,
-    uf: &mut UnionFind,
-    x: i32,
-    y: i32,
-) -> BTreeSet<usize> {
-    let mut roots = BTreeSet::new();
-    for layer in 0..layer_count {
-        if let Some(root) = owned_layer_root(segs, vias, point_id, uf, (x, y, layer)) {
-            roots.insert(root);
-        }
-    }
-    roots
-}
-
-fn collect_port_root_sets(
-    layer_count: u8,
-    port_ids: &[u32],
-    port_xy: &BTreeMap<u32, (i32, i32)>,
-    segs: &[crate::WireSegment],
-    vias: &[crate::Via],
-    point_id: &BTreeMap<(i32, i32, u8), usize>,
-    uf: &mut UnionFind,
-) -> (Vec<BTreeSet<usize>>, usize) {
-    let mut port_roots = Vec::with_capacity(port_ids.len());
-    let mut missing_ports = 0usize;
-    for &pid in port_ids {
-        let Some(&(px, py)) = port_xy.get(&pid) else {
-            missing_ports += 1;
-            port_roots.push(BTreeSet::new());
-            continue;
-        };
-        let roots = owned_port_roots(layer_count, segs, vias, point_id, uf, px, py);
-        if roots.is_empty() {
-            missing_ports += 1;
-        }
-        port_roots.push(roots);
-    }
-    (port_roots, missing_ports)
-}
-
-/// Distinct non-empty port root sets, in canonical `BTreeSet` order.
-fn distinct_nonempty_root_sets(port_roots: &[BTreeSet<usize>]) -> BTreeSet<BTreeSet<usize>> {
-    let mut sets = BTreeSet::new();
-    for roots in port_roots {
-        if !roots.is_empty() {
-            sets.insert(roots.clone());
-        }
-    }
-    sets
-}
-
-/// Smallest root ID that appears in every remaining set, if one exists.
-fn common_hitting_root(sets: &BTreeSet<BTreeSet<usize>>) -> Option<usize> {
-    let first = sets.iter().next()?;
-    first
-        .iter()
-        .copied()
-        .find(|&root| sets.iter().all(|s| s.contains(&root)))
-}
-
-fn sets_to_vecs(sets: &BTreeSet<BTreeSet<usize>>) -> Vec<Vec<usize>> {
-    sets.iter().map(|s| s.iter().copied().collect()).collect()
 }
 
 /// True when every element of strictly ascending `t` appears in strictly ascending `s`.
@@ -1174,63 +1083,26 @@ fn exact_solve_component_bounded(comp: Vec<Vec<usize>>, slack: usize) -> usize {
 }
 
 /// Exact minimum hitting set. Order-independent over ports, layers, and root IDs.
-fn min_hitting_set_size(sets: &BTreeSet<BTreeSet<usize>>) -> usize {
-    if sets.is_empty() {
-        return 0;
-    }
-    if common_hitting_root(sets).is_some() {
-        return 1;
-    }
-    let vecs = sets_to_vecs(sets);
-    let mut reduced = vecs.clone();
-    let forced = reduce_hitting_set(&mut reduced);
-    if reduced.is_empty() {
-        return forced;
-    }
-    if common_hitting_root_vecs(&reduced).is_some() {
-        return forced + 1;
-    }
-    let greedy = forced + greedy_hitting_set_size_vecs(&reduced);
-    let mut best = greedy.max(forced + 1);
-    branch_exact(&vecs, 0, &mut best);
-    best
-}
-
-/// Minimum conductor roots that hit every wired port. A port never joins two roots.
-fn missing_links_from_port_roots(port_roots: &[BTreeSet<usize>], missing_ports: usize) -> usize {
-    let sets = distinct_nonempty_root_sets(port_roots);
-    if sets.is_empty() {
+fn missing_links_from_port_roots(port_roots: &[Vec<usize>], missing_ports: usize) -> usize {
+    let mut wired = port_roots.iter().filter(|s| !s.is_empty());
+    let Some(first) = wired.next() else {
         return missing_ports.saturating_sub(1);
+    };
+    if first.iter().any(|r| wired.clone().all(|s| s.contains(r))) {
+        return missing_ports;
     }
-    let k = min_hitting_set_size(&sets);
-    (k + missing_ports).saturating_sub(1)
-}
-
-fn own_port_missing(
-    layer_count: u8,
-    port_ids: &[u32],
-    port_xy: &BTreeMap<u32, (i32, i32)>,
-    segs: &[crate::WireSegment],
-    vias: &[crate::Via],
-    point_id: &BTreeMap<(i32, i32, u8), usize>,
-    uf: &mut UnionFind,
-) -> usize {
-    let (port_roots, missing_ports) =
-        collect_port_root_sets(layer_count, port_ids, port_xy, segs, vias, point_id, uf);
-    missing_links_from_port_roots(&port_roots, missing_ports)
-}
-
-fn shared_port_membership_count<'a, I>(nets: I) -> usize
-where
-    I: IntoIterator<Item = (u32, &'a [u32])>,
-{
-    let mut owners: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
-    for (net_id, port_ids) in nets {
-        for &pid in port_ids {
-            owners.entry(pid).or_default().insert(net_id);
-        }
+    let mut sets: Vec<_> = port_roots
+        .iter()
+        .filter(|s| !s.is_empty())
+        .cloned()
+        .collect();
+    sort_dedup_sets(&mut sets);
+    let forced = reduce_hitting_set(&mut sets);
+    let mut best = greedy_hitting_set_size_vecs(&sets);
+    if !sets.is_empty() {
+        branch_exact(&sets, 0, &mut best);
     }
-    owners.values().filter(|nets| nets.len() > 1).count()
+    (forced + best + missing_ports).saturating_sub(1)
 }
 
 /// Verify a decoded diagram against serialized expected net memberships.
@@ -1245,8 +1117,10 @@ pub fn verify_connectivity(graph: &PortGraph, diagram: &RoutedDiagram) -> Certif
     let hierarchy_ok = graph_hierarchy_is_valid(&graph.nodes)
         && placed_hierarchy_is_valid(&diagram.nodes)
         && graph_diagram_parents_agree(graph, diagram);
-    let (ports_ok, bad_ports) = ports_and_nets_agree(graph, diagram);
-    let (mut nets_ok, mut bad_nets) = nets_agree(graph, diagram);
+    let expected = IdIndex::new(graph.ports.iter().map(|p| p.id));
+    let placed = IdIndex::new(diagram.ports.iter().map(|p| p.id));
+    let bad_ports = port_errors(graph, diagram, &expected, &placed);
+    let (mut bad_nets, shared_ports) = net_errors(graph, diagram, &expected, &placed);
     if routed_geometry_error(
         &diagram.nets,
         &diagram.segments,
@@ -1255,7 +1129,6 @@ pub fn verify_connectivity(graph: &PortGraph, diagram: &RoutedDiagram) -> Certif
     )
     .is_some()
     {
-        nets_ok = false;
         bad_nets += 1;
     }
     let mut node_overlaps = count_node_overlaps(diagram, hierarchy_ok);
@@ -1268,105 +1141,76 @@ pub fn verify_connectivity(graph: &PortGraph, diagram: &RoutedDiagram) -> Certif
     let illegal_shared = count_illegal_shared(diagram);
     let wire_node_hits = count_wire_node_hits(diagram, hierarchy_ok);
 
-    let (point_id, mut uf) = build_geom_conn(&diagram.segments, &diagram.vias);
-
-    let mut segs_by_net: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
-    for (i, s) in diagram.segments.iter().enumerate() {
-        segs_by_net.entry(s.net_id).or_default().push(i);
-    }
-    let mut vias_by_net: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
-    for (i, v) in diagram.vias.iter().enumerate() {
-        vias_by_net.entry(v.net_id).or_default().push(i);
-    }
-
     let mut dangling_stubs = bad_ports;
-    let port_xy: BTreeMap<u32, (i32, i32)> =
-        diagram.ports.iter().map(|p| (p.id, (p.x, p.y))).collect();
-    let shared_ports = shared_port_membership_count(
-        graph
-            .nets
-            .iter()
-            .map(|net| (net.id, net.port_ids.as_slice())),
-    )
-    .max(shared_port_membership_count(
-        diagram
-            .nets
-            .iter()
-            .map(|net| (net.net_id, net.port_ids.as_slice())),
-    ));
-    if shared_ports > 0 {
-        nets_ok = false;
-    }
-
     let mut missing_links = bad_nets;
     let mut unintended_shorts = shared_ports;
-    let mut root_owner: BTreeMap<usize, u32> = BTreeMap::new();
-    for net in &graph.nets {
+    let mut ids: Vec<_> = (0..diagram.segments.len() + diagram.vias.len()).collect();
+    ids.sort_unstable_by_key(|&i| conductor_net(diagram, i));
+    let mut uf = build_geom_conn(diagram, &ids);
+
+    let mut mixed = vec![false; ids.len()];
+    for (i, &id) in ids.iter().enumerate() {
+        let root = uf.find(i);
+        uf.parent[i] = root;
+        if conductor_net(diagram, ids[root]) != conductor_net(diagram, id) {
+            mixed[root] = true;
+        }
+    }
+
+    let global = uf.parent;
+    let mut root_owner = vec![None; ids.len()];
+    let mut seen = vec![usize::MAX; ids.len()];
+    let mut port_roots: Vec<Vec<usize>> = Vec::new();
+    let mut local = Vec::new();
+    for (ordinal, net) in graph.nets.iter().enumerate() {
         if net.port_ids.len() < 2 {
             continue;
         }
-        let (segs, vias) = net_owned_geometry(diagram, net.id, &segs_by_net, &vias_by_net);
-        let (port_root_sets, missing_ports) = collect_port_root_sets(
-            diagram.layer_count,
-            &net.port_ids,
-            &port_xy,
-            &segs,
-            &vias,
-            &point_id,
-            &mut uf,
-        );
-        dangling_stubs += missing_ports;
-        let global_missing = missing_links_from_port_roots(&port_root_sets, missing_ports);
-        let own_missing = own_net_missing(
-            diagram,
-            net.id,
-            &net.port_ids,
-            &port_xy,
-            &segs_by_net,
-            &vias_by_net,
-        );
-        missing_links += global_missing.max(own_missing);
-
-        // Claim every distinct global component touched by this net's own
-        // segments and vias. Port coordinates are not a layer-blind claim.
-        let mut net_roots_seen: BTreeSet<usize> = BTreeSet::new();
-        if let Some(list) = segs_by_net.get(&net.id) {
-            for &i in list {
-                let s = &diagram.segments[i];
-                if let Some(&id) = point_id.get(&(s.x0, s.y0, s.layer)) {
-                    net_roots_seen.insert(uf.find(id));
-                }
-                if let Some(&id) = point_id.get(&(s.x1, s.y1, s.layer)) {
-                    net_roots_seen.insert(uf.find(id));
-                }
-            }
-        }
-        if let Some(list) = vias_by_net.get(&net.id) {
-            for &i in list {
-                let v = &diagram.vias[i];
-                if let Some(&id) = point_id.get(&(v.x, v.y, v.from_layer)) {
-                    net_roots_seen.insert(uf.find(id));
-                }
-                if let Some(&id) = point_id.get(&(v.x, v.y, v.to_layer)) {
-                    net_roots_seen.insert(uf.find(id));
-                }
-            }
-        }
-        for r in net_roots_seen {
-            if let Some(&prev_net) = root_owner.get(&r) {
-                if prev_net != net.id {
+        let start = ids.partition_point(|&i| conductor_net(diagram, i) < net.id);
+        let end = start + ids[start..].partition_point(|&i| conductor_net(diagram, i) == net.id);
+        let owned = &ids[start..end];
+        let roots = &global[start..end];
+        // Claim once per global component, including disconnected stubs.
+        for &r in roots {
+            if seen[r] != ordinal {
+                seen[r] = ordinal;
+                if *root_owner[r].get_or_insert(net.id) != net.id {
                     unintended_shorts += 1;
                 }
-            } else {
-                root_owner.insert(r, net.id);
             }
         }
+        // Removing foreign wires only splits components. Every owned hitting
+        // set maps to a global one of at most the same size, with identical
+        // untouched ports. Thus max(global, owned) is exactly owned. Pure
+        // components already have the owned partition.
+        let roots = if roots.iter().any(|&r| mixed[r]) {
+            let mut own = build_geom_conn(diagram, owned);
+            local.clear();
+            local.extend((0..owned.len()).map(|i| own.find(i)));
+            &local[..]
+        } else {
+            roots
+        };
+
+        let mut missing = 0;
+        if port_roots.len() < net.port_ids.len() {
+            port_roots.resize_with(net.port_ids.len(), Vec::new);
+        }
+        let sets = &mut port_roots[..net.port_ids.len()];
+        for (&pid, set) in net.port_ids.iter().zip(sets.iter_mut()) {
+            set.clear();
+            if let Some(i) = placed.last(pid) {
+                let p = &diagram.ports[i];
+                owned_port_roots(diagram, owned, roots, p.x, p.y, set);
+            }
+            missing += usize::from(set.is_empty());
+        }
+        dangling_stubs += missing;
+        missing_links += missing_links_from_port_roots(sets, missing);
     }
 
     let certified = hierarchy_ok
         && sizes_ok
-        && ports_ok
-        && nets_ok
         && missing_links == 0
         && unintended_shorts == 0
         && node_overlaps == 0
@@ -1394,11 +1238,14 @@ fn _side_keep() -> Side {
 mod missing_links_from_port_roots_tests {
     use super::*;
 
-    fn roots(ids: &[usize]) -> BTreeSet<usize> {
-        ids.iter().copied().collect()
+    fn roots(ids: &[usize]) -> Vec<usize> {
+        let mut v = ids.to_vec();
+        v.sort_unstable();
+        v.dedup();
+        v
     }
 
-    fn permute3(items: [BTreeSet<usize>; 3]) -> [[BTreeSet<usize>; 3]; 6] {
+    fn permute3(items: [Vec<usize>; 3]) -> [[Vec<usize>; 3]; 6] {
         let [a, b, c] = items;
         [
             [a.clone(), b.clone(), c.clone()],
@@ -1442,12 +1289,12 @@ mod missing_links_from_port_roots_tests {
 
     #[test]
     fn empty_root_sets_use_missing_ports() {
-        let sets = [BTreeSet::new(), BTreeSet::new()];
+        let sets = [Vec::new(), Vec::new()];
         assert_eq!(missing_links_from_port_roots(&sets, 2), 1);
         assert_eq!(missing_links_from_port_roots(&[], 0), 0);
     }
 
-    fn hitting_counterexample(a: usize, b: usize, c: usize) -> [BTreeSet<usize>; 8] {
+    fn hitting_counterexample(a: usize, b: usize, c: usize) -> [Vec<usize>; 8] {
         [
             roots(&[a, b, 10]),
             roots(&[a, b, 11]),
@@ -1499,7 +1346,7 @@ mod missing_links_from_port_roots_tests {
         assert_eq!(missing_links_from_port_roots(&sets, 0), 3);
     }
 
-    fn odd_cycle_25(shift: usize) -> Vec<BTreeSet<usize>> {
+    fn odd_cycle_25(shift: usize) -> Vec<Vec<usize>> {
         (0..25)
             .map(|i| {
                 let a = (i + shift) % 25;
@@ -1526,6 +1373,90 @@ mod missing_links_from_port_roots_tests {
             let mut shifted_rev = shifted;
             shifted_rev.reverse();
             assert_eq!(missing_links_from_port_roots(&shifted_rev, 0), 12);
+        }
+    }
+}
+
+#[cfg(test)]
+mod sweep_tests {
+    use super::*;
+
+    #[test]
+    fn expired_and_future_columns_do_not_connect_at_closed_boundaries() {
+        let span = |line, lo, hi, id| Span {
+            layer: 0,
+            line,
+            lo,
+            hi,
+            id,
+        };
+        // Mixed lengths, repeated x, clipped query ranges, and a partial last
+        // subtree exercise both the descent and expired-subtree skip.
+        let v = [
+            span(-8, -9, 8, 0),
+            span(-3, i32::MIN, -1, 1),
+            span(-3, 1, 8, 2),
+            span(0, -4, 0, 3),
+            span(4, 0, 2, 4),
+            span(5, 3, 6, 5),
+            span(9, -1, 9, 6),
+        ];
+        let h = [
+            span(i32::MIN, -3, 5, 7),
+            span(0, -3, 5, 8),
+            span(3, 4, 9, 9),
+        ];
+        let mut uf = UnionFind::new(10);
+        crossings(&h, &v, &mut uf);
+        let mut expected = UnionFind::new(10);
+        for row in h {
+            for col in v {
+                if (row.lo..=row.hi).contains(&col.line) && (col.lo..=col.hi).contains(&row.line) {
+                    expected.union(row.id, col.id);
+                }
+            }
+        }
+        for i in 0..10 {
+            for j in 0..i {
+                assert_eq!(
+                    uf.find(i) == uf.find(j),
+                    expected.find(i) == expected.find(j)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_box_sweep_matches_pairwise_for_both_axes() {
+        let mut diagram =
+            crate::layout_and_route(&PortGraph::default(), &crate::RouteOptions::default())
+                .unwrap();
+        for (columns, rows) in [(13, 281), (271, 17)] {
+            diagram.nodes.clear();
+            for id in 0..300 {
+                diagram.nodes.push(crate::PlacedNode {
+                    id,
+                    parent_id: u32::MAX,
+                    x: (id % columns) as i32 - 7,
+                    y: (id * 11 % rows) as i32 - 145,
+                    w: id % 5 + 1,
+                    h: id % 9 + 1,
+                    kind: 0,
+                    rank_score: 0,
+                });
+            }
+            let count = diagram
+                .nodes
+                .iter()
+                .enumerate()
+                .map(|(i, a)| {
+                    diagram.nodes[..i]
+                        .iter()
+                        .filter(|b| aabb_overlap_nodes(a, b))
+                        .count()
+                })
+                .sum::<usize>();
+            assert_eq!(count_node_overlaps(&diagram, true), count);
         }
     }
 }

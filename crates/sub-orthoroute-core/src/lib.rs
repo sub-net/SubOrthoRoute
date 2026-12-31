@@ -64,6 +64,60 @@ pub(crate) fn wire_hits_node_interior(n: &PlacedNode, x0: i32, y0: i32, x1: i32,
     }
 }
 
+/// Sorted starts and prefix maxima bound the candidates on either axis.
+/// Storage is proportional to node count, independent of coordinate range.
+struct Obstacles<'a> {
+    x: Vec<(i64, i64, &'a PlacedNode)>,
+    y: Vec<(i64, i64, &'a PlacedNode)>,
+}
+
+impl<'a> Obstacles<'a> {
+    fn new(nodes: impl Iterator<Item = &'a PlacedNode>) -> Self {
+        let mut x = Vec::new();
+        let mut y = Vec::new();
+        for n in nodes {
+            let (left, top, right, bottom) = node_box(n);
+            x.push((left, right, n));
+            y.push((top, bottom, n));
+        }
+        for axis in [&mut x, &mut y] {
+            axis.sort_unstable_by_key(|e| e.0);
+            let mut end = i64::MIN;
+            for e in axis {
+                end = end.max(e.1);
+                e.1 = end;
+            }
+        }
+        Self { x, y }
+    }
+
+    fn hits(
+        &self,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+    ) -> impl Iterator<Item = &'a PlacedNode> + '_ {
+        let mut candidates = &self.x[..];
+        if x0 == x1 || y0 == y1 {
+            for (axis, a, b) in [(&self.x, x0, x1), (&self.y, y0, y1)] {
+                let end = axis.partition_point(|e| e.0 < i64::from(a.max(b)));
+                let start = axis[..end].partition_point(|e| e.1 <= i64::from(a.min(b)));
+                if end - start < candidates.len() {
+                    candidates = &axis[start..end];
+                    if candidates.is_empty() {
+                        break;
+                    }
+                }
+            }
+        }
+        candidates
+            .iter()
+            .map(|e| e.2)
+            .filter(move |n| wire_hits_node_interior(n, x0, y0, x1, y1))
+    }
+}
+
 /// Wire format magic bytes for `SOR1`.
 pub const SOR1_MAGIC: [u8; 4] = *b"SOR1";
 /// Supported `SOR1` format version.
