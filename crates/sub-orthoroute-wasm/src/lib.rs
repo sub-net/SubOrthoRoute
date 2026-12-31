@@ -6,10 +6,284 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use sub_orthoroute_core::{
-    decode_sor1, encode_sor1, layout_and_route, verify_connectivity, NetSpec, NodeSpec, PortGraph,
-    PortSpec, RouteMode, RouteOptions, Side,
+    decode_sor1, encode_sor1, layout_and_route, verify_connectivity, verify_routed_diagram,
+    NetSpec, NodeSpec, PortGraph, PortSpec, RouteMode, RouteOptions, Side,
 };
 use wasm_bindgen::prelude::*;
+
+#[derive(Clone, Debug)]
+enum Json {
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(String),
+    Arr(Vec<Json>),
+    Obj(Vec<(String, Json)>),
+}
+
+struct Parser<'a> {
+    s: &'a [u8],
+    i: usize,
+}
+
+impl<'a> Parser<'a> {
+    fn new(src: &'a str) -> Self {
+        Self {
+            s: src.as_bytes(),
+            i: 0,
+        }
+    }
+    fn skip(&mut self) {
+        while self.i < self.s.len() && self.s[self.i].is_ascii_whitespace() {
+            self.i += 1;
+        }
+    }
+    fn peek(&mut self) -> Option<u8> {
+        self.skip();
+        self.s.get(self.i).copied()
+    }
+    fn bump(&mut self) -> Option<u8> {
+        let c = self.peek()?;
+        self.i += 1;
+        Some(c)
+    }
+    fn parse(&mut self) -> Result<Json, &'static str> {
+        let v = self.value()?;
+        self.skip();
+        if self.i != self.s.len() {
+            return Err("trailing json");
+        }
+        Ok(v)
+    }
+    fn value(&mut self) -> Result<Json, &'static str> {
+        match self.peek() {
+            Some(b'n') => {
+                self.expect(b"null")?;
+                Ok(Json::Null)
+            }
+            Some(b't') => {
+                self.expect(b"true")?;
+                Ok(Json::Bool(true))
+            }
+            Some(b'f') => {
+                self.expect(b"false")?;
+                Ok(Json::Bool(false))
+            }
+            Some(b'"') => Ok(Json::Str(self.string()?)),
+            Some(b'[') => self.array(),
+            Some(b'{') => self.object(),
+            Some(c) if c == b'-' || c.is_ascii_digit() => self.number(),
+            _ => Err("invalid json"),
+        }
+    }
+    fn expect(&mut self, lit: &[u8]) -> Result<(), &'static str> {
+        self.skip();
+        if self.s.get(self.i..self.i + lit.len()) == Some(lit) {
+            self.i += lit.len();
+            Ok(())
+        } else {
+            Err("invalid json literal")
+        }
+    }
+    fn string(&mut self) -> Result<String, &'static str> {
+        if self.bump() != Some(b'"') {
+            return Err("expected string");
+        }
+        let mut out = String::new();
+        while let Some(c) = self.s.get(self.i).copied() {
+            self.i += 1;
+            match c {
+                b'"' => return Ok(out),
+                b'\\' => {
+                    let e = self.s.get(self.i).copied().ok_or("bad escape")?;
+                    self.i += 1;
+                    out.push(match e {
+                        b'"' | b'\\' | b'/' => e as char,
+                        b'n' => '\n',
+                        b't' => '\t',
+                        b'r' => '\r',
+                        _ => return Err("bad escape"),
+                    });
+                }
+                _ => out.push(c as char),
+            }
+        }
+        Err("unterminated string")
+    }
+    fn number(&mut self) -> Result<Json, &'static str> {
+        self.skip();
+        let start = self.i;
+        if self.s.get(self.i) == Some(&b'-') {
+            self.i += 1;
+        }
+        while self.s.get(self.i).is_some_and(|c| c.is_ascii_digit()) {
+            self.i += 1;
+        }
+        if self.s.get(self.i) == Some(&b'.') {
+            self.i += 1;
+            while self.s.get(self.i).is_some_and(|c| c.is_ascii_digit()) {
+                self.i += 1;
+            }
+        }
+        let txt = core::str::from_utf8(&self.s[start..self.i]).map_err(|_| "bad number")?;
+        let n: f64 = txt.parse().map_err(|_| "bad number")?;
+        Ok(Json::Num(n))
+    }
+    fn array(&mut self) -> Result<Json, &'static str> {
+        self.bump();
+        let mut items = Vec::new();
+        if self.peek() == Some(b']') {
+            self.i += 1;
+            return Ok(Json::Arr(items));
+        }
+        loop {
+            items.push(self.value()?);
+            match self.peek() {
+                Some(b',') => {
+                    self.i += 1;
+                }
+                Some(b']') => {
+                    self.i += 1;
+                    return Ok(Json::Arr(items));
+                }
+                _ => return Err("bad array"),
+            }
+        }
+    }
+    fn object(&mut self) -> Result<Json, &'static str> {
+        self.bump();
+        let mut items = Vec::new();
+        if self.peek() == Some(b'}') {
+            self.i += 1;
+            return Ok(Json::Obj(items));
+        }
+        loop {
+            let key = match self.value()? {
+                Json::Str(s) => s,
+                _ => return Err("object key must be a string"),
+            };
+            self.skip();
+            if self.s.get(self.i) != Some(&b':') {
+                return Err("expected colon");
+            }
+            self.i += 1;
+            items.push((key, self.value()?));
+            match self.peek() {
+                Some(b',') => {
+                    self.i += 1;
+                }
+                Some(b'}') => {
+                    self.i += 1;
+                    return Ok(Json::Obj(items));
+                }
+                _ => return Err("bad object"),
+            }
+        }
+    }
+}
+
+fn obj_get<'a>(v: &'a Json, key: &str) -> Option<&'a Json> {
+    match v {
+        Json::Obj(items) => items.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+        _ => None,
+    }
+}
+
+fn as_u32(v: &Json) -> Option<u32> {
+    match v {
+        Json::Num(n) if *n >= 0.0 && *n <= u32::MAX as f64 && n.fract() == 0.0 => Some(*n as u32),
+        _ => None,
+    }
+}
+
+fn as_u8(v: &Json) -> Option<u8> {
+    as_u32(v).and_then(|n| u8::try_from(n).ok())
+}
+
+fn parse_side(v: &Json) -> Result<Side, &'static str> {
+    if let Some(n) = as_u8(v) {
+        return Side::from_u8(n).map_err(|_| "bad side");
+    }
+    match v {
+        Json::Str(s) => match s.as_str() {
+            "north" | "North" => Ok(Side::North),
+            "east" | "East" => Ok(Side::East),
+            "south" | "South" => Ok(Side::South),
+            "west" | "West" => Ok(Side::West),
+            _ => Err("bad side"),
+        },
+        _ => Err("bad side"),
+    }
+}
+
+fn parse_graph(json: &Json) -> Result<PortGraph, &'static str> {
+    let nodes_v = obj_get(json, "nodes").ok_or("missing nodes")?;
+    let ports_v = obj_get(json, "ports").ok_or("missing ports")?;
+    let nets_v = obj_get(json, "nets").ok_or("missing nets")?;
+    let Json::Arr(nodes_a) = nodes_v else {
+        return Err("nodes must be an array");
+    };
+    let Json::Arr(ports_a) = ports_v else {
+        return Err("ports must be an array");
+    };
+    let Json::Arr(nets_a) = nets_v else {
+        return Err("nets must be an array");
+    };
+    let mut nodes = Vec::new();
+    for n in nodes_a {
+        nodes.push(NodeSpec {
+            id: obj_get(n, "id").and_then(as_u32).ok_or("node id")?,
+            parent_id: obj_get(n, "parent_id").and_then(as_u32).unwrap_or(u32::MAX),
+            width: obj_get(n, "width").and_then(as_u32).ok_or("node width")?,
+            height: obj_get(n, "height").and_then(as_u32).ok_or("node height")?,
+            kind: obj_get(n, "kind").and_then(as_u32).unwrap_or(0) as u16,
+            depth_priority: obj_get(n, "depth_priority").and_then(as_u32).unwrap_or(1),
+        });
+    }
+    let mut ports = Vec::new();
+    for p in ports_a {
+        ports.push(PortSpec {
+            id: obj_get(p, "id").and_then(as_u32).ok_or("port id")?,
+            node_id: obj_get(p, "node_id").and_then(as_u32).ok_or("port node")?,
+            side: parse_side(obj_get(p, "side").ok_or("port side")?)?,
+            offset: obj_get(p, "offset").and_then(as_u32).unwrap_or(1),
+            group_id: obj_get(p, "group_id").and_then(as_u32).unwrap_or(0),
+            fixed_order: matches!(obj_get(p, "fixed_order"), Some(Json::Bool(true))),
+        });
+    }
+    let mut nets = Vec::new();
+    for n in nets_a {
+        let Json::Arr(pids) = obj_get(n, "port_ids").ok_or("port_ids")? else {
+            return Err("port_ids must be an array");
+        };
+        let mut port_ids = Vec::new();
+        for pid in pids {
+            port_ids.push(as_u32(pid).ok_or("port id")?);
+        }
+        nets.push(NetSpec {
+            id: obj_get(n, "id").and_then(as_u32).ok_or("net id")?,
+            port_ids,
+            kind: obj_get(n, "kind").and_then(as_u8).unwrap_or(0),
+            preferred_layer: obj_get(n, "preferred_layer").and_then(as_u8).unwrap_or(0),
+        });
+    }
+    Ok(PortGraph { nodes, ports, nets })
+}
+
+fn parse_opts(json: &Json) -> Result<RouteOptions, &'static str> {
+    let mut opts = RouteOptions::default();
+    if let Some(v) = obj_get(json, "mode") {
+        let m = as_u8(v).ok_or("mode")?;
+        opts.mode = RouteMode::from_u8(m).map_err(|_| "mode")?;
+    }
+    if let Some(v) = obj_get(json, "layers").or_else(|| obj_get(json, "layer_count")) {
+        opts.layer_count = as_u8(v).ok_or("layers")?;
+    }
+    if let Some(Json::Num(n)) = obj_get(json, "target_aspect_ratio") {
+        opts.target_aspect_ratio = *n as f32;
+    }
+    Ok(opts)
+}
 
 fn build_chain_graph(node_count: u32) -> PortGraph {
     let mut nodes = Vec::with_capacity(node_count as usize);
@@ -52,49 +326,50 @@ fn build_chain_graph(node_count: u32) -> PortGraph {
     PortGraph { nodes, ports, nets }
 }
 
-fn parse_u32_field(src: &str, key: &str, default: u32) -> u32 {
-    let Some(idx) = src.find(key) else {
-        return default;
-    };
-    let tail = &src[idx + key.len()..];
-    let digits: String = tail
-        .chars()
-        .skip_while(|c| !c.is_ascii_digit())
-        .take_while(|c| c.is_ascii_digit())
-        .collect();
-    digits.parse().unwrap_or(default)
+fn graph_from_json(graph_json: &str) -> Result<PortGraph, String> {
+    let parsed = Parser::new(graph_json).parse().map_err(|e| e.to_string())?;
+    if let Some(Json::Arr(_)) = obj_get(&parsed, "nodes") {
+        return parse_graph(&parsed).map_err(|e| e.to_string());
+    }
+    if let Some(n) = obj_get(&parsed, "nodes").and_then(as_u32) {
+        return Ok(build_chain_graph(n.clamp(1, 500)));
+    }
+    Err("graph json must contain a nodes array or a node count".to_string())
 }
 
 #[wasm_bindgen]
 pub fn layout_and_route_json(graph_json: &str, opts_json: &str) -> Result<Vec<u8>, JsValue> {
-    let n = parse_u32_field(graph_json, "nodes", 8).clamp(1, 500);
-    let mode_u8 = parse_u32_field(opts_json, "mode", 1).min(2) as u8;
-    let layers = parse_u32_field(opts_json, "layers", 4).clamp(1, 16) as u8;
-    let mode = RouteMode::from_u8(mode_u8).map_err(|e| JsValue::from_str(&e.to_string()))?;
-    let g = build_chain_graph(n);
-    let opts = RouteOptions {
-        mode,
-        layer_count: layers,
-        ..RouteOptions::default()
-    };
+    let g = graph_from_json(graph_json).map_err(|e| JsValue::from_str(&e))?;
+    let opts_v = Parser::new(if opts_json.trim().is_empty() {
+        "{}"
+    } else {
+        opts_json
+    })
+    .parse()
+    .map_err(JsValue::from_str)?;
+    let opts = parse_opts(&opts_v).map_err(JsValue::from_str)?;
     let diag = layout_and_route(&g, &opts).map_err(|e| JsValue::from_str(&e.to_string()))?;
     encode_sor1(&diag).map_err(|e| JsValue::from_str(&e.to_string()))
 }
 
 #[wasm_bindgen]
 pub fn verify_sor1_json(graph_json: &str, sor: &[u8]) -> Result<String, JsValue> {
-    let n = parse_u32_field(graph_json, "nodes", 8).clamp(1, 500);
-    let g = build_chain_graph(n);
     let diag = decode_sor1(sor).map_err(|e| JsValue::from_str(&e.to_string()))?;
-    let r = verify_connectivity(&g, &diag);
+    let r = if graph_json.trim().is_empty() {
+        verify_routed_diagram(&diag)
+    } else {
+        let g = graph_from_json(graph_json).map_err(|e| JsValue::from_str(&e))?;
+        verify_connectivity(&g, &diag)
+    };
     Ok(format!(
-        "{{\"certified\":{},\"missing_links\":{},\"unintended_shorts\":{},\"node_overlaps\":{},\"illegal_shared\":{},\"dangling\":{}}}",
+        "{{\"certified\":{},\"missing_links\":{},\"unintended_shorts\":{},\"node_overlaps\":{},\"illegal_shared\":{},\"dangling\":{},\"wire_node_hits\":{}}}",
         r.certified,
         r.missing_links,
         r.unintended_shorts,
         r.node_overlaps,
         r.illegal_shared_segments,
-        r.dangling_stubs
+        r.dangling_stubs,
+        r.wire_node_hits
     ))
 }
 
@@ -118,4 +393,22 @@ pub fn query_tile_json(sor: &[u8], z: u8, tx: u32, ty: u32) -> Result<String, Js
     Ok(format!(
         "{{\"z\":{z},\"tx\":{tx},\"ty\":{ty},\"nodes\":{ids}}}"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_real_graph_json() {
+        let g = graph_from_json(
+            r#"{"nodes":[{"id":10,"width":8,"height":6},{"id":20,"width":8,"height":6}],
+                "ports":[{"id":100,"node_id":10,"side":2},{"id":200,"node_id":20,"side":0}],
+                "nets":[{"id":7,"port_ids":[100,200]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(g.nodes[0].id, 10);
+        assert_eq!(g.ports[0].id, 100);
+        assert_eq!(g.nets[0].port_ids, vec![100, 200]);
+    }
 }

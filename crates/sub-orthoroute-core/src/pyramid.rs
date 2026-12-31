@@ -4,12 +4,28 @@
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
-use crate::{RoutedDiagram, TilePyramid, TileRecord};
+use crate::{RouteError, RoutedDiagram, TilePyramid, TileRecord, MAX_ZOOM};
 
 /// Build a semantic-zoom quadtree tile pyramid (`tile_dim = 256` virtual units per level).
+///
+/// `max_zoom` must be `< 64` so `1u64 << z` is defined.
 pub fn build_tile_pyramid(diagram: &RoutedDiagram, max_zoom: u8) -> TilePyramid {
+    try_build_tile_pyramid(diagram, max_zoom).unwrap_or(TilePyramid {
+        max_zoom: max_zoom.min(MAX_ZOOM),
+        tiles: Vec::new(),
+    })
+}
+
+/// Fallible pyramid builder used by layout, CLI, and tests.
+pub fn try_build_tile_pyramid(
+    diagram: &RoutedDiagram,
+    max_zoom: u8,
+) -> Result<TilePyramid, RouteError> {
+    if max_zoom > MAX_ZOOM {
+        return Err(RouteError::InvalidMaxZoom);
+    }
+
     let mut ranked: Vec<usize> = (0..diagram.nodes.len()).collect();
-    // Highest rank first; tie-break deterministically by node ID.
     ranked.sort_by(|&a, &b| {
         diagram.nodes[b]
             .rank_score
@@ -25,7 +41,6 @@ pub fn build_tile_pyramid(diagram: &RoutedDiagram, max_zoom: u8) -> TilePyramid 
         let tile_world = span.div_ceil(grid).max(1);
         let mut by_tile: BTreeMap<(u32, u32), Vec<u32>> = BTreeMap::new();
         let mut placed_labels: Vec<(i64, i64, i64, i64)> = Vec::new();
-        // Minimum label footprint shrinks as zoom increases.
         let label_pad = ((256u64 >> z.min(6)).max(8)) as i64;
 
         for &idx in &ranked {
@@ -57,5 +72,5 @@ pub fn build_tile_pyramid(diagram: &RoutedDiagram, max_zoom: u8) -> TilePyramid 
         }
     }
 
-    TilePyramid { max_zoom, tiles }
+    Ok(TilePyramid { max_zoom, tiles })
 }

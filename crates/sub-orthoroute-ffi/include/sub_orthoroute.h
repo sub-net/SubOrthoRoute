@@ -24,6 +24,13 @@ typedef struct SubOrthoRouteBuf {
     size_t len;
 } SubOrthoRouteBuf;
 
+/* Alignment: pointers must match the pointee alignment (1 for bytes, 4 for u32).
+ * Lifetime: solve buffers stay valid until sub_orthoroute_free.
+ * Slice length: sor1_bytes must hold `len` readable bytes.
+ * Error string: the pointer from sub_orthoroute_error stays valid until the next
+ * FFI call on the same thread. Copy it if a longer lifetime is required.
+ * Failed solve writes {NULL, 0} to out_sor1.
+ */
 int sub_orthoroute_solve(
     uint32_t node_count,
     uint8_t route_mode,

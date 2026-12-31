@@ -1,23 +1,29 @@
 #![no_std]
-#![forbid(unsafe_code)]
+#![cfg_attr(not(feature = "simd"), forbid(unsafe_code))]
+#![cfg_attr(feature = "simd", deny(unsafe_op_in_unsafe_fn))]
 
 extern crate alloc;
+
+#[cfg(feature = "std")]
+extern crate std;
 
 pub mod cdt;
 pub mod crc32c;
 pub mod layout;
 pub mod pyramid;
 pub mod router;
+pub mod simd;
 pub mod sor1;
 pub mod verify;
 
 use alloc::vec::Vec;
 
 pub use crc32c::crc32c;
-pub use pyramid::build_tile_pyramid;
+pub use pyramid::{build_tile_pyramid, try_build_tile_pyramid};
 pub use router::layout_and_route;
+pub use simd::simd_backend_name;
 pub use sor1::{decode_sor1, encode_sor1, parse_sor1_header, Sor1Header};
-pub use verify::verify_connectivity;
+pub use verify::{reconstruct_graph, verify_connectivity, verify_routed_diagram};
 
 /// Wire format magic bytes for `SOR1`.
 pub const SOR1_MAGIC: [u8; 4] = *b"SOR1";
@@ -25,6 +31,8 @@ pub const SOR1_MAGIC: [u8; 4] = *b"SOR1";
 pub const SOR1_VERSION: u8 = 1;
 /// Fixed header size of `SOR1` in bytes.
 pub const SOR1_HEADER_LEN: usize = 64;
+/// Encoded port record size. Version 1 stores the port `id` in the first 4 bytes.
+pub const SOR1_PORT_STRIDE: usize = 32;
 
 /// `SOR1` header flags.
 pub const FLAG_ORIGIN_BOTTOM_LEFT: u8 = 1 << 0;
@@ -39,8 +47,12 @@ pub const MAX_NODES: usize = 1_048_576;
 pub const MAX_PORTS: usize = 4_194_304;
 pub const MAX_NETS: usize = 4_194_304;
 pub const MAX_SEGMENTS: usize = 16_777_216;
+pub const MAX_VIAS: usize = 16_777_216;
 pub const MAX_TILES: usize = 1_048_576;
+pub const MAX_TILE_ITEMS: usize = 16_777_216;
 pub const MAX_PAYLOAD_BYTES: usize = 1_073_741_824;
+/// Highest legal `max_zoom`. `1u64 << z` is defined only for `z < 64`.
+pub const MAX_ZOOM: u8 = 63;
 
 /// Errors returned by `sub-orthoroute-core`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,6 +75,8 @@ pub enum RouteError {
     ZeroSizeNode,
     NonFiniteValue,
     RoutingFailed,
+    InvalidMaxZoom,
+    InvalidGeometry,
 }
 
 impl core::fmt::Display for RouteError {
@@ -86,6 +100,8 @@ impl core::fmt::Display for RouteError {
             Self::ZeroSizeNode => "node width and height must be positive",
             Self::NonFiniteValue => "non-finite floating-point value",
             Self::RoutingFailed => "router failed to complete orthogonal connection",
+            Self::InvalidMaxZoom => "max_zoom must be < 64",
+            Self::InvalidGeometry => "decoded geometry is not orthogonal or is out of range",
         };
         f.write_str(msg)
     }
@@ -232,7 +248,7 @@ pub struct PlacedNode {
     pub rank_score: u32,
 }
 
-/// Placed port output record (matches `SOR1` 24-byte port layout).
+/// Placed port output record (matches `SOR1` 32-byte port layout).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PlacedPort {
     pub id: u32,
@@ -315,6 +331,7 @@ pub struct CertificateReport {
     pub node_overlaps: usize,
     pub illegal_shared_segments: usize,
     pub dangling_stubs: usize,
+    pub wire_node_hits: usize,
 }
 
 /// Complete routed diagram and optional tile pyramid.

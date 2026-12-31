@@ -1,0 +1,292 @@
+//! Regression tests for dual-review Blocker and Major defects.
+
+use sub_orthoroute_core::{
+    crc32c, decode_sor1, encode_sor1, layout_and_route, try_build_tile_pyramid,
+    verify_connectivity, verify_routed_diagram, NetSpec, NodeSpec, PortGraph, PortSpec, RouteError,
+    RouteMode, RouteOptions, Side, FLAG_CERTIFIED, MAX_ZOOM,
+};
+
+fn synth_graph(node_count: u32) -> PortGraph {
+    let mut nodes = Vec::new();
+    let mut ports = Vec::new();
+    let mut nets = Vec::new();
+    for i in 0..node_count {
+        nodes.push(NodeSpec {
+            id: i,
+            parent_id: u32::MAX,
+            width: 8,
+            height: 6,
+            kind: 0,
+            depth_priority: 1,
+        });
+        ports.push(PortSpec {
+            id: 100 + i * 2,
+            node_id: i,
+            side: Side::South,
+            offset: 1,
+            group_id: 1,
+            fixed_order: false,
+        });
+        ports.push(PortSpec {
+            id: 100 + i * 2 + 1,
+            node_id: i,
+            side: Side::North,
+            offset: 1,
+            group_id: 2,
+            fixed_order: false,
+        });
+    }
+    for i in 0..node_count.saturating_sub(1) {
+        nets.push(NetSpec {
+            id: i,
+            port_ids: vec![100 + i * 2, 100 + (i + 1) * 2 + 1],
+            kind: 0,
+            preferred_layer: 0,
+        });
+    }
+    PortGraph { nodes, ports, nets }
+}
+
+fn recrc(bytes: &mut [u8]) {
+    let payload_len = u64::from_le_bytes(bytes[52..60].try_into().unwrap()) as usize;
+    let payload_end = 64 + payload_len;
+    let pcrc = crc32c(&bytes[64..payload_end]);
+    bytes[payload_end..payload_end + 4].copy_from_slice(&pcrc.to_le_bytes());
+    let hc = crc32c(&bytes[0..60]);
+    bytes[60..64].copy_from_slice(&hc.to_le_bytes());
+}
+
+#[test]
+fn sparse_port_ids_roundtrip_and_decode_verify() {
+    let g = synth_graph(6);
+    let d = layout_and_route(&g, &RouteOptions::default()).unwrap();
+    assert!(d.ports.iter().any(|p| p.id == 100));
+    let bytes = encode_sor1(&d).unwrap();
+    let decoded = decode_sor1(&bytes).unwrap();
+    let ids: Vec<u32> = decoded.ports.iter().map(|p| p.id).collect();
+    assert!(ids.contains(&100));
+    assert!(ids.contains(&111));
+    let cert = verify_connectivity(&g, &decoded);
+    assert!(cert.certified, "{cert:?}");
+    let recon = verify_routed_diagram(&decoded);
+    assert!(recon.certified, "{recon:?}");
+}
+
+#[test]
+fn flag_flip_without_geometry_fails_recomputed_verify() {
+    let g = synth_graph(4);
+    let d = layout_and_route(&g, &RouteOptions::default()).unwrap();
+    let mut bytes = encode_sor1(&d).unwrap();
+    bytes[5] &= !FLAG_CERTIFIED;
+    recrc(&mut bytes);
+    let decoded = decode_sor1(&bytes).unwrap();
+    assert_eq!(decoded.flags & FLAG_CERTIFIED, 0);
+    // Geometry is still valid, so a real verify still certifies.
+    assert!(verify_connectivity(&g, &decoded).certified);
+
+    // Break a segment endpoint so connectivity fails even if the flag is set.
+    let mut bad = encode_sor1(&d).unwrap();
+    bad[5] |= FLAG_CERTIFIED;
+    let node_bytes = d.nodes.len() * 32;
+    let port_bytes = d.ports.len() * 32;
+    let net_bytes = d.nets.len() * 16;
+    let seg0 = 64 + node_bytes + port_bytes + net_bytes;
+    let x0 = i32::from_le_bytes(bad[seg0..seg0 + 4].try_into().unwrap());
+    let y0 = i32::from_le_bytes(bad[seg0 + 4..seg0 + 8].try_into().unwrap());
+    let x1 = i32::from_le_bytes(bad[seg0 + 8..seg0 + 12].try_into().unwrap());
+    let y1 = i32::from_le_bytes(bad[seg0 + 12..seg0 + 16].try_into().unwrap());
+    if x0 == x1 {
+        bad[seg0 + 12..seg0 + 16].copy_from_slice(&(y1 + 17).to_le_bytes());
+    } else {
+        bad[seg0 + 8..seg0 + 12].copy_from_slice(&(x1 + 17).to_le_bytes());
+    }
+    let _ = y0;
+    recrc(&mut bad);
+    let decoded = decode_sor1(&bad).unwrap();
+    assert!(!verify_connectivity(&g, &decoded).certified);
+}
+
+#[test]
+fn tile_item_overlap_is_rejected() {
+    let g = synth_graph(4);
+    let d = layout_and_route(&g, &RouteOptions::default()).unwrap();
+    let mut bytes = encode_sor1(&d).unwrap();
+    let decoded = decode_sor1(&bytes).unwrap();
+    if decoded.pyramid.tiles.len() < 2 {
+        return;
+    }
+    let node_bytes = decoded.nodes.len() * 32;
+    let port_bytes = decoded.ports.len() * 32;
+    let net_bytes = decoded.nets.len() * 16;
+    let seg_bytes = decoded.segments.len() * 24;
+    let via_bytes = decoded.vias.len() * 16;
+    let tile0 = 64 + node_bytes + port_bytes + net_bytes + seg_bytes + via_bytes;
+    // Force tile 1 to reuse tile 0's item range.
+    let tile1 = tile0 + 24;
+    bytes[tile1 + 12..tile1 + 16].copy_from_slice(&0u32.to_le_bytes());
+    recrc(&mut bytes);
+    assert_eq!(
+        decode_sor1(&bytes).unwrap_err(),
+        RouteError::InvalidGeometry
+    );
+}
+
+#[test]
+fn leftover_payload_diagonal_and_bad_net_layer_rejected() {
+    let g = synth_graph(3);
+    let d = layout_and_route(&g, &RouteOptions::default()).unwrap();
+    let bytes = encode_sor1(&d).unwrap();
+
+    let mut diag = bytes.clone();
+    let node_bytes = d.nodes.len() * 32;
+    let port_bytes = d.ports.len() * 32;
+    let net_bytes = d.nets.len() * 16;
+    let seg0 = 64 + node_bytes + port_bytes + net_bytes;
+    // Make first segment diagonal.
+    diag[seg0 + 8..seg0 + 12].copy_from_slice(&(d.segments[0].x0 + 3).to_le_bytes());
+    diag[seg0 + 12..seg0 + 16].copy_from_slice(&(d.segments[0].y0 + 3).to_le_bytes());
+    recrc(&mut diag);
+    assert_eq!(decode_sor1(&diag).unwrap_err(), RouteError::InvalidGeometry);
+
+    let mut layer = bytes.clone();
+    let net0 = 64 + node_bytes + port_bytes;
+    layer[net0 + 5] = 15;
+    recrc(&mut layer);
+    assert_eq!(
+        decode_sor1(&layer).unwrap_err(),
+        RouteError::InvalidLayerCount
+    );
+}
+
+#[test]
+fn max_zoom_64_is_rejected() {
+    let g = synth_graph(3);
+    let opts = RouteOptions {
+        max_zoom: 64,
+        ..RouteOptions::default()
+    };
+    assert_eq!(
+        layout_and_route(&g, &opts).unwrap_err(),
+        RouteError::InvalidMaxZoom
+    );
+    let d = layout_and_route(&g, &RouteOptions::default()).unwrap();
+    assert_eq!(
+        try_build_tile_pyramid(&d, 64).unwrap_err(),
+        RouteError::InvalidMaxZoom
+    );
+    const { assert!(MAX_ZOOM < 64) };
+}
+
+#[test]
+fn layer_count_one_has_no_shorts() {
+    let g = synth_graph(8);
+    let opts = RouteOptions {
+        layer_count: 1,
+        mode: RouteMode::BusRail,
+        ..RouteOptions::default()
+    };
+    let d = layout_and_route(&g, &opts).unwrap();
+    let cert = verify_connectivity(&g, &d);
+    assert!(cert.certified, "{cert:?}");
+    assert_eq!(cert.unintended_shorts, 0);
+}
+
+#[test]
+fn channel_grid_and_bus_rail_emit_distinct_geometry() {
+    let g = synth_graph(8);
+    let grid = layout_and_route(
+        &g,
+        &RouteOptions {
+            mode: RouteMode::ChannelGrid,
+            ..RouteOptions::default()
+        },
+    )
+    .unwrap();
+    let bus = layout_and_route(
+        &g,
+        &RouteOptions {
+            mode: RouteMode::BusRail,
+            ..RouteOptions::default()
+        },
+    )
+    .unwrap();
+    assert_ne!(grid.segments, bus.segments);
+    assert!(verify_connectivity(&g, &grid).certified);
+    assert!(verify_connectivity(&g, &bus).certified);
+}
+
+#[test]
+fn parent_id_changes_layout() {
+    let mut g = synth_graph(4);
+    let flat = layout_and_route(&g, &RouteOptions::default()).unwrap();
+    g.nodes[1].parent_id = 0;
+    g.nodes[2].parent_id = 0;
+    let nested = layout_and_route(&g, &RouteOptions::default()).unwrap();
+    let flat_xy: Vec<_> = flat
+        .nodes
+        .iter()
+        .map(|n| (n.id, n.x, n.y, n.w, n.h))
+        .collect();
+    let nest_xy: Vec<_> = nested
+        .nodes
+        .iter()
+        .map(|n| (n.id, n.x, n.y, n.w, n.h))
+        .collect();
+    assert_ne!(flat_xy, nest_xy);
+}
+
+#[test]
+fn cdt_sleeve_avoids_node_interiors() {
+    let g = synth_graph(8);
+    let d = layout_and_route(
+        &g,
+        &RouteOptions {
+            mode: RouteMode::CdtSleeve,
+            layer_count: 2,
+            ..RouteOptions::default()
+        },
+    )
+    .unwrap();
+    let cert = verify_connectivity(&g, &d);
+    assert_eq!(cert.wire_node_hits, 0, "{cert:?}");
+    assert!(cert.certified, "{cert:?}");
+}
+
+#[test]
+fn wire_through_node_fails_certificate() {
+    let g = synth_graph(2);
+    let mut d = layout_and_route(&g, &RouteOptions::default()).unwrap();
+    let n = d.nodes[0];
+    d.segments.push(sub_orthoroute_core::WireSegment {
+        x0: n.x + 1,
+        y0: n.y + 1,
+        x1: n.x + 1,
+        y1: n.y + (n.h as i32) - 1,
+        net_id: 0,
+        layer: 0,
+        flags: 0,
+    });
+    let cert = verify_connectivity(&g, &d);
+    assert!(cert.wire_node_hits > 0);
+    assert!(!cert.certified);
+}
+
+#[test]
+fn oversized_node_dimension_is_rejected() {
+    let g = PortGraph {
+        nodes: vec![NodeSpec {
+            id: 0,
+            parent_id: u32::MAX,
+            width: (i32::MAX as u32) + 1,
+            height: 4,
+            kind: 0,
+            depth_priority: 0,
+        }],
+        ports: Vec::new(),
+        nets: Vec::new(),
+    };
+    assert_eq!(
+        layout_and_route(&g, &RouteOptions::default()).unwrap_err(),
+        RouteError::InvalidGraph
+    );
+}

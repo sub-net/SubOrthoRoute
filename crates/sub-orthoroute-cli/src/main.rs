@@ -2,12 +2,13 @@
 
 use std::env;
 use std::fs;
+use std::process;
 use std::time::Instant;
 
 use sub_orthoroute_core::{
-    build_tile_pyramid, decode_sor1, encode_sor1, layout_and_route, parse_sor1_header,
-    verify_connectivity, NetSpec, NodeSpec, PortGraph, PortSpec, RouteMode, RouteOptions, Side,
-    FLAG_CERTIFIED,
+    decode_sor1, encode_sor1, layout_and_route, parse_sor1_header, try_build_tile_pyramid,
+    verify_connectivity, verify_routed_diagram, NetSpec, NodeSpec, PortGraph, PortSpec, RouteMode,
+    RouteOptions, Side, FLAG_CERTIFIED, MAX_ZOOM,
 };
 
 fn usage() -> ! {
@@ -18,9 +19,22 @@ fn usage() -> ! {
          sub-orthoroute verify <file.sor1>\n  \
          sub-orthoroute svg <file.sor1> --output <out.svg>\n  \
          sub-orthoroute tile-pyramid <file.sor1> --max-zoom <Z>\n  \
-         sub-orthoroute bench"
+         sub-orthoroute bench [--json]"
     );
-    std::process::exit(2);
+    process::exit(2);
+}
+
+fn need_value(args: &[String], i: usize) -> &str {
+    if i + 1 >= args.len() {
+        eprintln!("missing value for {}", args[i]);
+        process::exit(2);
+    }
+    args[i + 1].as_str()
+}
+
+fn die(msg: &str) -> ! {
+    eprintln!("{msg}");
+    process::exit(1);
 }
 
 fn synth_graph(node_count: u32) -> PortGraph {
@@ -87,15 +101,17 @@ fn main() {
             while i < args.len() {
                 match args[i].as_str() {
                     "--nodes" => {
-                        n = args[i + 1].parse().expect("nodes");
+                        n = need_value(&args, i)
+                            .parse()
+                            .unwrap_or_else(|_| die("nodes must be an integer"));
                         i += 2;
                     }
                     "--mode" => {
-                        mode = parse_mode(&args[i + 1]);
+                        mode = parse_mode(need_value(&args, i));
                         i += 2;
                     }
                     "--output" => {
-                        out = args[i + 1].clone();
+                        out = need_value(&args, i).to_string();
                         i += 2;
                     }
                     _ => usage(),
@@ -109,9 +125,9 @@ fn main() {
                 mode,
                 ..RouteOptions::default()
             };
-            let diag = layout_and_route(&g, &opts).expect("layout_and_route");
-            let bytes = encode_sor1(&diag).expect("encode_sor1");
-            fs::write(&out, &bytes).expect("write sor1");
+            let diag = layout_and_route(&g, &opts).unwrap_or_else(|e| die(&e.to_string()));
+            let bytes = encode_sor1(&diag).unwrap_or_else(|e| die(&e.to_string()));
+            fs::write(&out, &bytes).unwrap_or_else(|e| die(&e.to_string()));
             println!(
                 "wrote {out} ({} B, certified={})",
                 bytes.len(),
@@ -122,20 +138,27 @@ fn main() {
             if args.len() != 3 {
                 usage();
             }
-            let bytes = fs::read(&args[2]).expect("read sor1");
-            let hdr = parse_sor1_header(&bytes).expect("header");
-            let diag = decode_sor1(&bytes).expect("decode");
+            let bytes = fs::read(&args[2]).unwrap_or_else(|e| die(&e.to_string()));
+            let hdr = parse_sor1_header(&bytes).unwrap_or_else(|e| die(&e.to_string()));
+            let diag = decode_sor1(&bytes).unwrap_or_else(|e| die(&e.to_string()));
+            let cert = verify_routed_diagram(&diag);
             println!(
-                "{{\"version\":{},\"certified\":{},\"nodes\":{},\"ports\":{},\"nets\":{},\"segments\":{},\"vias\":{},\"tiles\":{}}}",
+                "{{\"version\":{},\"certified\":{},\"nodes\":{},\"ports\":{},\"nets\":{},\"segments\":{},\"vias\":{},\"tiles\":{},\"missing_links\":{},\"unintended_shorts\":{},\"wire_node_hits\":{}}}",
                 hdr.version,
-                (diag.flags & FLAG_CERTIFIED) != 0,
+                cert.certified,
                 hdr.node_count,
                 hdr.port_count,
                 hdr.net_count,
                 hdr.segment_count,
                 hdr.via_count,
-                hdr.tile_count
+                hdr.tile_count,
+                cert.missing_links,
+                cert.unintended_shorts,
+                cert.wire_node_hits
             );
+            if !cert.certified {
+                process::exit(1);
+            }
         }
         "svg" => {
             let mut in_path = String::new();
@@ -144,7 +167,7 @@ fn main() {
             while i < args.len() {
                 match args[i].as_str() {
                     "--output" => {
-                        out_path = args[i + 1].clone();
+                        out_path = need_value(&args, i).to_string();
                         i += 2;
                     }
                     p if in_path.is_empty() => {
@@ -157,7 +180,8 @@ fn main() {
             if in_path.is_empty() || out_path.is_empty() {
                 usage();
             }
-            let diag = decode_sor1(&fs::read(&in_path).expect("read")).expect("decode");
+            let diag = decode_sor1(&fs::read(&in_path).unwrap_or_else(|e| die(&e.to_string())))
+                .unwrap_or_else(|e| die(&e.to_string()));
             let scale = 10;
             let mut svg = format!(
                 "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {} {}\">\n",
@@ -184,7 +208,7 @@ fn main() {
                 ));
             }
             svg.push_str("</svg>\n");
-            fs::write(&out_path, svg).expect("write svg");
+            fs::write(&out_path, svg).unwrap_or_else(|e| die(&e.to_string()));
             println!("wrote {out_path}");
         }
         "tile-pyramid" => {
@@ -192,11 +216,25 @@ fn main() {
                 usage();
             }
             let mut max_zoom = 3u8;
-            if args.len() >= 5 && args[3] == "--max-zoom" {
-                max_zoom = args[4].parse().expect("max-zoom");
+            let mut i = 3;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--max-zoom" => {
+                        max_zoom = need_value(&args, i)
+                            .parse()
+                            .unwrap_or_else(|_| die("max-zoom must be an integer"));
+                        i += 2;
+                    }
+                    _ => usage(),
+                }
             }
-            let diag = decode_sor1(&fs::read(&args[2]).expect("read")).expect("decode");
-            let pyr = build_tile_pyramid(&diag, max_zoom);
+            if max_zoom > MAX_ZOOM {
+                die("max_zoom must be < 64");
+            }
+            let diag = decode_sor1(&fs::read(&args[2]).unwrap_or_else(|e| die(&e.to_string())))
+                .unwrap_or_else(|e| die(&e.to_string()));
+            let pyr =
+                try_build_tile_pyramid(&diag, max_zoom).unwrap_or_else(|e| die(&e.to_string()));
             println!(
                 "{{\"max_zoom\":{},\"tile_count\":{}}}",
                 pyr.max_zoom,
@@ -204,23 +242,33 @@ fn main() {
             );
         }
         "bench" => {
+            let json = args.iter().any(|a| a == "--json");
             let g = synth_graph(120);
             let opts = RouteOptions {
                 mode: RouteMode::BusRail,
                 ..RouteOptions::default()
             };
             let t0 = Instant::now();
-            let diag = layout_and_route(&g, &opts).expect("route");
+            let diag = layout_and_route(&g, &opts).unwrap_or_else(|e| die(&e.to_string()));
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
             let tv = Instant::now();
             let cert = verify_connectivity(&g, &diag);
             let v_ms = tv.elapsed().as_secs_f64() * 1000.0;
-            println!(
-                "nodes=120 bus_rail: {ms:.2} ms | verify: {v_ms:.2} ms | certified={} segs={} vias={}",
-                cert.certified,
-                diag.segments.len(),
-                diag.vias.len()
-            );
+            if json {
+                println!(
+                    "{{\"nodes\":120,\"bus_rail_ms\":{ms:.2},\"verify_ms\":{v_ms:.2},\"certified\":{},\"segs\":{},\"vias\":{}}}",
+                    cert.certified,
+                    diag.segments.len(),
+                    diag.vias.len()
+                );
+            } else {
+                println!(
+                    "nodes=120 bus_rail: {ms:.2} ms | verify: {v_ms:.2} ms | certified={} segs={} vias={}",
+                    cert.certified,
+                    diag.segments.len(),
+                    diag.vias.len()
+                );
+            }
         }
         _ => usage(),
     }

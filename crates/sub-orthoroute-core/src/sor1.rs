@@ -1,6 +1,7 @@
 //! Little-endian `SOR1` binary container with exact 64-byte header, 8-byte aligned
 //! sequential sections, CRC-32C trailer, and overflow-safe 32-bit (`wasm32`) bounds checks.
 
+use alloc::collections::BTreeSet;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -8,7 +9,8 @@ use crate::crc32c::crc32c;
 use crate::{
     PlacedNode, PlacedPort, RouteError, RouteMode, RoutedDiagram, RoutedNet, Side, TilePyramid,
     TileRecord, Via, WireSegment, KNOWN_HEADER_FLAGS, MAX_NETS, MAX_NODES, MAX_PAYLOAD_BYTES,
-    MAX_PORTS, MAX_SEGMENTS, MAX_TILES, SOR1_HEADER_LEN, SOR1_MAGIC, SOR1_VERSION,
+    MAX_PORTS, MAX_SEGMENTS, MAX_TILES, MAX_TILE_ITEMS, MAX_VIAS, MAX_ZOOM, SOR1_HEADER_LEN,
+    SOR1_MAGIC, SOR1_PORT_STRIDE, SOR1_VERSION,
 };
 
 /// Parsed 64-byte `SOR1` header.
@@ -99,6 +101,7 @@ pub fn parse_sor1_header(bytes: &[u8]) -> Result<Sor1Header, RouteError> {
         || port_count as usize > MAX_PORTS
         || net_count as usize > MAX_NETS
         || segment_count as usize > MAX_SEGMENTS
+        || via_count as usize > MAX_VIAS
         || tile_count as usize > MAX_TILES
     {
         return Err(RouteError::PayloadTooLarge);
@@ -139,6 +142,13 @@ pub fn parse_sor1_header(bytes: &[u8]) -> Result<Sor1Header, RouteError> {
     })
 }
 
+fn pad8(payload: &mut Vec<u8>) {
+    let pad = (8 - (payload.len() % 8)) % 8;
+    if pad > 0 {
+        payload.resize(payload.len() + pad, 0);
+    }
+}
+
 /// Encode a `RoutedDiagram` into deterministic little-endian `SOR1` bytes.
 pub fn encode_sor1(d: &RoutedDiagram) -> Result<Vec<u8>, RouteError> {
     if (d.flags & !KNOWN_HEADER_FLAGS) != 0 {
@@ -153,10 +163,14 @@ pub fn encode_sor1(d: &RoutedDiagram) -> Result<Vec<u8>, RouteError> {
     if !d.target_aspect_ratio.is_finite() || d.target_aspect_ratio < 0.0 {
         return Err(RouteError::InvalidHeader);
     }
+    if d.pyramid.max_zoom > MAX_ZOOM {
+        return Err(RouteError::InvalidMaxZoom);
+    }
     if d.nodes.len() > MAX_NODES
         || d.ports.len() > MAX_PORTS
         || d.nets.len() > MAX_NETS
         || d.segments.len() > MAX_SEGMENTS
+        || d.vias.len() > MAX_VIAS
         || d.pyramid.tiles.len() > MAX_TILES
     {
         return Err(RouteError::PayloadTooLarge);
@@ -177,20 +191,32 @@ pub fn encode_sor1(d: &RoutedDiagram) -> Result<Vec<u8>, RouteError> {
         payload.extend_from_slice(&n.rank_score.to_le_bytes());
     }
 
-    // 2. Ports (24 bytes each)
+    // 2. Ports (32 bytes each, including the stable port id)
     for p in &d.ports {
+        payload.extend_from_slice(&p.id.to_le_bytes());
         payload.extend_from_slice(&p.node_id.to_le_bytes());
         payload.extend_from_slice(&p.group_id.to_le_bytes());
-        payload.push(p.side as u8);
-        payload.push(p.flags);
-        payload.extend_from_slice(&0u16.to_le_bytes());
         payload.extend_from_slice(&p.offset.to_le_bytes());
         payload.extend_from_slice(&p.x.to_le_bytes());
         payload.extend_from_slice(&p.y.to_le_bytes());
+        payload.push(p.side as u8);
+        payload.push(p.flags);
+        payload.extend_from_slice(&0u16.to_le_bytes());
+        payload.extend_from_slice(&0u32.to_le_bytes());
     }
 
     // 3. Nets (16 bytes each)
     for net in &d.nets {
+        if net.layer >= d.layer_count {
+            return Err(RouteError::InvalidLayerCount);
+        }
+        let end = net
+            .seg_start
+            .checked_add(net.seg_count)
+            .ok_or(RouteError::AllocationLimit)?;
+        if end as usize > d.segments.len() {
+            return Err(RouteError::InvalidGeometry);
+        }
         payload.extend_from_slice(&net.net_id.to_le_bytes());
         payload.push(net.kind);
         payload.push(net.layer);
@@ -201,6 +227,12 @@ pub fn encode_sor1(d: &RoutedDiagram) -> Result<Vec<u8>, RouteError> {
 
     // 4. Segments (24 bytes each)
     for s in &d.segments {
+        if s.x0 != s.x1 && s.y0 != s.y1 {
+            return Err(RouteError::InvalidGeometry);
+        }
+        if s.layer >= d.layer_count {
+            return Err(RouteError::InvalidLayerCount);
+        }
         payload.extend_from_slice(&s.x0.to_le_bytes());
         payload.extend_from_slice(&s.y0.to_le_bytes());
         payload.extend_from_slice(&s.x1.to_le_bytes());
@@ -213,6 +245,9 @@ pub fn encode_sor1(d: &RoutedDiagram) -> Result<Vec<u8>, RouteError> {
 
     // 5. Vias (16 bytes each)
     for v in &d.vias {
+        if v.from_layer >= d.layer_count || v.to_layer >= d.layer_count {
+            return Err(RouteError::InvalidLayerCount);
+        }
         payload.extend_from_slice(&v.x.to_le_bytes());
         payload.extend_from_slice(&v.y.to_le_bytes());
         payload.extend_from_slice(&v.net_id.to_le_bytes());
@@ -223,8 +258,18 @@ pub fn encode_sor1(d: &RoutedDiagram) -> Result<Vec<u8>, RouteError> {
 
     // 6. Tiles (24 bytes each + u32 item list + 0..7 pad bytes to 8-byte alignment)
     let mut item_offset = 0u32;
+    let mut item_sum = 0usize;
     for t in &d.pyramid.tiles {
+        if t.z > MAX_ZOOM {
+            return Err(RouteError::InvalidMaxZoom);
+        }
         let item_count = t.node_ids.len() as u32;
+        item_sum = item_sum
+            .checked_add(t.node_ids.len())
+            .ok_or(RouteError::AllocationLimit)?;
+        if item_sum > MAX_TILE_ITEMS {
+            return Err(RouteError::PayloadTooLarge);
+        }
         payload.push(t.z);
         payload.push(t.flags);
         payload.extend_from_slice(&0u16.to_le_bytes());
@@ -242,10 +287,7 @@ pub fn encode_sor1(d: &RoutedDiagram) -> Result<Vec<u8>, RouteError> {
             payload.extend_from_slice(&nid.to_le_bytes());
         }
     }
-    let pad = (8 - (payload.len() % 8)) % 8;
-    if pad > 0 {
-        payload.resize(payload.len() + pad, 0);
-    }
+    pad8(&mut payload);
 
     if payload.len() > MAX_PAYLOAD_BYTES {
         return Err(RouteError::PayloadTooLarge);
@@ -315,6 +357,7 @@ pub fn decode_sor1(bytes: &[u8]) -> Result<RoutedDiagram, RouteError> {
 
     let n_start = take(&mut pos, hdr.node_count as usize, 32)?;
     let mut nodes = Vec::with_capacity(hdr.node_count as usize);
+    let mut node_ids = BTreeSet::new();
     for i in 0..hdr.node_count as usize {
         let o = n_start + i * 32;
         let w = r_u32(payload, o + 16);
@@ -322,8 +365,12 @@ pub fn decode_sor1(bytes: &[u8]) -> Result<RoutedDiagram, RouteError> {
         if w == 0 || h == 0 {
             return Err(RouteError::ZeroSizeNode);
         }
+        let id = r_u32(payload, o);
+        if !node_ids.insert(id) {
+            return Err(RouteError::DuplicateId);
+        }
         nodes.push(PlacedNode {
-            id: r_u32(payload, o),
+            id,
             parent_id: r_u32(payload, o + 4),
             x: r_i32(payload, o + 8),
             y: r_i32(payload, o + 12),
@@ -334,32 +381,58 @@ pub fn decode_sor1(bytes: &[u8]) -> Result<RoutedDiagram, RouteError> {
         });
     }
 
-    let p_start = take(&mut pos, hdr.port_count as usize, 24)?;
+    let p_start = take(&mut pos, hdr.port_count as usize, SOR1_PORT_STRIDE)?;
     let mut ports = Vec::with_capacity(hdr.port_count as usize);
+    let mut port_ids = BTreeSet::new();
     for i in 0..hdr.port_count as usize {
-        let o = p_start + i * 24;
+        let o = p_start + i * SOR1_PORT_STRIDE;
+        let id = r_u32(payload, o);
+        if !port_ids.insert(id) {
+            return Err(RouteError::DuplicateId);
+        }
+        let node_id = r_u32(payload, o + 4);
+        if !node_ids.contains(&node_id) {
+            return Err(RouteError::InvalidGraph);
+        }
         ports.push(PlacedPort {
-            id: i as u32,
-            node_id: r_u32(payload, o),
-            group_id: r_u32(payload, o + 4),
-            side: Side::from_u8(payload[o + 8])?,
-            flags: payload[o + 9],
+            id,
+            node_id,
+            group_id: r_u32(payload, o + 8),
             offset: r_u32(payload, o + 12),
             x: r_i32(payload, o + 16),
             y: r_i32(payload, o + 20),
+            side: Side::from_u8(payload[o + 24])?,
+            flags: payload[o + 25],
         });
     }
 
     let net_start = take(&mut pos, hdr.net_count as usize, 16)?;
     let mut nets = Vec::with_capacity(hdr.net_count as usize);
+    let mut net_ids = BTreeSet::new();
     for i in 0..hdr.net_count as usize {
         let o = net_start + i * 16;
+        let net_id = r_u32(payload, o);
+        if !net_ids.insert(net_id) {
+            return Err(RouteError::DuplicateId);
+        }
+        let layer = payload[o + 5];
+        if layer >= hdr.layer_count {
+            return Err(RouteError::InvalidLayerCount);
+        }
+        let seg_start = r_u32(payload, o + 8);
+        let seg_count = r_u32(payload, o + 12);
+        let end = seg_start
+            .checked_add(seg_count)
+            .ok_or(RouteError::AllocationLimit)?;
+        if end > hdr.segment_count {
+            return Err(RouteError::InvalidGeometry);
+        }
         nets.push(RoutedNet {
-            net_id: r_u32(payload, o),
+            net_id,
             kind: payload[o + 4],
-            layer: payload[o + 5],
-            seg_start: r_u32(payload, o + 8),
-            seg_count: r_u32(payload, o + 12),
+            layer,
+            seg_start,
+            seg_count,
         });
     }
 
@@ -371,15 +444,36 @@ pub fn decode_sor1(bytes: &[u8]) -> Result<RoutedDiagram, RouteError> {
         if layer >= hdr.layer_count {
             return Err(RouteError::InvalidLayerCount);
         }
+        let x0 = r_i32(payload, o);
+        let y0 = r_i32(payload, o + 4);
+        let x1 = r_i32(payload, o + 8);
+        let y1 = r_i32(payload, o + 12);
+        if x0 != x1 && y0 != y1 {
+            return Err(RouteError::InvalidGeometry);
+        }
+        let net_id = r_u32(payload, o + 16);
+        if !net_ids.is_empty() && !net_ids.contains(&net_id) {
+            return Err(RouteError::InvalidGeometry);
+        }
         segments.push(WireSegment {
-            x0: r_i32(payload, o),
-            y0: r_i32(payload, o + 4),
-            x1: r_i32(payload, o + 8),
-            y1: r_i32(payload, o + 12),
-            net_id: r_u32(payload, o + 16),
+            x0,
+            y0,
+            x1,
+            y1,
+            net_id,
             layer,
             flags: payload[o + 21],
         });
+    }
+
+    for net in &nets {
+        let start = net.seg_start as usize;
+        let end = start + net.seg_count as usize;
+        for seg in &segments[start..end] {
+            if seg.net_id != net.net_id {
+                return Err(RouteError::InvalidGeometry);
+            }
+        }
     }
 
     let v_start = take(&mut pos, hdr.via_count as usize, 16)?;
@@ -403,40 +497,60 @@ pub fn decode_sor1(bytes: &[u8]) -> Result<RoutedDiagram, RouteError> {
     let t_start = take(&mut pos, hdr.tile_count as usize, 24)?;
     let mut tile_metas: Vec<(u8, u8, u32, u32, usize, usize)> =
         Vec::with_capacity(hdr.tile_count as usize);
-    let mut total_items = 0usize;
+    let mut expect_off = 0usize;
+    let mut item_sum = 0usize;
     for i in 0..hdr.tile_count as usize {
         let o = t_start + i * 24;
         let z = payload[o];
+        if z > MAX_ZOOM {
+            return Err(RouteError::InvalidMaxZoom);
+        }
         let flags = payload[o + 1];
         let tx = r_u32(payload, o + 4);
         let ty = r_u32(payload, o + 8);
         let item_off = r_u32(payload, o + 12) as usize;
         let item_cnt = r_u32(payload, o + 16) as usize;
-        let end = item_off
+        if item_off != expect_off {
+            return Err(RouteError::InvalidGeometry);
+        }
+        item_sum = item_sum
             .checked_add(item_cnt)
             .ok_or(RouteError::AllocationLimit)?;
-        if end > total_items {
-            total_items = end;
+        if item_sum > MAX_TILE_ITEMS {
+            return Err(RouteError::PayloadTooLarge);
         }
+        expect_off = item_sum;
         tile_metas.push((z, flags, tx, ty, item_off, item_cnt));
     }
 
-    let items_start = take(&mut pos, total_items, 4)?;
+    let items_start = take(&mut pos, item_sum, 4)?;
     let mut tiles = Vec::with_capacity(hdr.tile_count as usize);
     let mut max_zoom = 0u8;
     for (z, flags, tx, ty, item_off, item_cnt) in tile_metas {
         max_zoom = max_zoom.max(z);
-        let mut node_ids = Vec::with_capacity(item_cnt);
+        let mut node_ids_t = Vec::with_capacity(item_cnt);
         for k in 0..item_cnt {
-            node_ids.push(r_u32(payload, items_start + (item_off + k) * 4));
+            let nid = r_u32(payload, items_start + (item_off + k) * 4);
+            if !node_ids.contains(&nid) {
+                return Err(RouteError::InvalidGeometry);
+            }
+            node_ids_t.push(nid);
         }
         tiles.push(TileRecord {
             z,
             flags,
             tx,
             ty,
-            node_ids,
+            node_ids: node_ids_t,
         });
+    }
+
+    let remain = payload.len().saturating_sub(pos);
+    if remain >= 8 {
+        return Err(RouteError::TrailingBytes);
+    }
+    if payload[pos..].iter().any(|&b| b != 0) {
+        return Err(RouteError::TrailingBytes);
     }
 
     Ok(RoutedDiagram {

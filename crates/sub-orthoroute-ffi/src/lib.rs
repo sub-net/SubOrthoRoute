@@ -1,4 +1,12 @@
 //! Panic-safe C99 FFI bindings for `SubOrthoRoute`.
+//!
+//! Alignment, lifetime, and slice contracts:
+//! - `sor1_bytes` must be aligned to 1 and hold `len` readable bytes.
+//! - Output pointers must be aligned for their pointee type and writable.
+//! - `SubOrthoRouteBuf.data` from `sub_orthoroute_solve` stays valid until `sub_orthoroute_free`.
+//! - `sub_orthoroute_error` returns a thread-local pointer that stays valid until the next
+//!   FFI call on the same thread. Copy the string if the caller needs a longer lifetime.
+//! - A failed `sub_orthoroute_solve` writes `{null, 0}` to `out_sor1`.
 
 use std::cell::RefCell;
 use std::ffi::{c_char, c_int, CString};
@@ -7,8 +15,8 @@ use std::ptr;
 use std::slice;
 
 use sub_orthoroute_core::{
-    decode_sor1, encode_sor1, layout_and_route, parse_sor1_header, NetSpec, NodeSpec, PortGraph,
-    PortSpec, RouteError, RouteMode, RouteOptions, Side, FLAG_CERTIFIED,
+    decode_sor1, encode_sor1, layout_and_route, parse_sor1_header, verify_routed_diagram, NetSpec,
+    NodeSpec, PortGraph, PortSpec, RouteError, RouteMode, RouteOptions, Side,
 };
 
 pub const SUB_ORTHOROUTE_OK: c_int = 0;
@@ -51,7 +59,9 @@ fn map_err(e: RouteError) -> c_int {
         | RouteError::TruncatedInput
         | RouteError::TrailingBytes
         | RouteError::PayloadTooLarge
-        | RouteError::AllocationLimit => set_err(SUB_ORTHOROUTE_ERR_FORMAT, &e.to_string()),
+        | RouteError::AllocationLimit
+        | RouteError::InvalidGeometry
+        | RouteError::InvalidMaxZoom => set_err(SUB_ORTHOROUTE_ERR_FORMAT, &e.to_string()),
         _ => set_err(SUB_ORTHOROUTE_ERR_INVALID, &e.to_string()),
     }
 }
@@ -97,10 +107,23 @@ fn build_synthetic_chain(node_count: u32) -> PortGraph {
     PortGraph { nodes, ports, nets }
 }
 
+fn clear_out(out_sor1: *mut SubOrthoRouteBuf) {
+    if !out_sor1.is_null() {
+        unsafe {
+            *out_sor1 = SubOrthoRouteBuf {
+                data: ptr::null_mut(),
+                len: 0,
+            };
+        }
+    }
+}
+
 /// Lay out, route, certify, and serialize a synthetic `node_count`-node netlist into `SOR1`.
 ///
 /// # Safety
-/// `out_sor1` must be a valid writable pointer. Caller must release with `sub_orthoroute_free`.
+/// `out_sor1` must be a valid writable pointer aligned for `SubOrthoRouteBuf`.
+/// On success the caller owns `out_sor1.data` and must release it with `sub_orthoroute_free`.
+/// On failure this function writes `{null, 0}` to `out_sor1`.
 #[no_mangle]
 pub unsafe extern "C" fn sub_orthoroute_solve(
     node_count: u32,
@@ -112,6 +135,7 @@ pub unsafe extern "C" fn sub_orthoroute_solve(
     if out_sor1.is_null() {
         return set_err(SUB_ORTHOROUTE_ERR_NULL, "null out_sor1");
     }
+    clear_out(out_sor1);
     if node_count == 0 || node_count > 10_000 {
         return set_err(SUB_ORTHOROUTE_ERR_INVALID, "node_count out of range");
     }
@@ -133,15 +157,21 @@ pub unsafe extern "C" fn sub_orthoroute_solve(
         Ok::<(), RouteError>(())
     })) {
         Ok(Ok(())) => clear_err(),
-        Ok(Err(e)) => map_err(e),
-        Err(_) => set_err(SUB_ORTHOROUTE_ERR_PANIC, "panic in sub_orthoroute_solve"),
+        Ok(Err(e)) => {
+            clear_out(out_sor1);
+            map_err(e)
+        }
+        Err(_) => {
+            clear_out(out_sor1);
+            set_err(SUB_ORTHOROUTE_ERR_PANIC, "panic in sub_orthoroute_solve")
+        }
     }
 }
 
-/// Verify an `SOR1` container and report its `FLAG_CERTIFIED` bit.
+/// Decode `SOR1`, recompute connectivity, and write `1` when the certificate holds.
 ///
 /// # Safety
-/// `sor1_bytes` must hold `len` readable bytes, and `out_certified` must be writable.
+/// `sor1_bytes` must hold `len` readable bytes. `out_certified` must be writable and aligned.
 #[no_mangle]
 pub unsafe extern "C" fn sub_orthoroute_verify(
     sor1_bytes: *const u8,
@@ -154,7 +184,8 @@ pub unsafe extern "C" fn sub_orthoroute_verify(
     match catch_unwind(AssertUnwindSafe(|| {
         let bytes = slice::from_raw_parts(sor1_bytes, len);
         let diag = decode_sor1(bytes)?;
-        *out_certified = u8::from((diag.flags & FLAG_CERTIFIED) != 0);
+        let cert = verify_routed_diagram(&diag);
+        *out_certified = u8::from(cert.certified);
         Ok::<(), RouteError>(())
     })) {
         Ok(Ok(())) => clear_err(),
@@ -166,7 +197,7 @@ pub unsafe extern "C" fn sub_orthoroute_verify(
 /// Decode `SOR1` header and return node and segment counts.
 ///
 /// # Safety
-/// `sor1_bytes` must hold `len` readable bytes, and output pointers must be writable.
+/// `sor1_bytes` must hold `len` readable bytes. Output pointers must be writable and aligned.
 #[no_mangle]
 pub unsafe extern "C" fn sub_orthoroute_decode_sor1(
     sor1_bytes: *const u8,
@@ -197,9 +228,10 @@ pub unsafe extern "C" fn sub_orthoroute_decode_sor1(
 ///
 /// # Safety
 /// `buf` must be empty or returned by `sub_orthoroute_solve` and freed at most once.
+/// A non-null pointer with `len == 0` is treated as an empty boxed slice and released.
 #[no_mangle]
 pub unsafe extern "C" fn sub_orthoroute_free(buf: SubOrthoRouteBuf) {
-    if !buf.data.is_null() && buf.len > 0 {
+    if !buf.data.is_null() {
         let _ = catch_unwind(AssertUnwindSafe(|| {
             drop(Box::from_raw(ptr::slice_from_raw_parts_mut(
                 buf.data, buf.len,
@@ -215,7 +247,43 @@ pub extern "C" fn sub_orthoroute_error_code() -> c_int {
 }
 
 /// Return a NUL-terminated error message for the last call on this thread.
+///
+/// The pointer stays valid until the next FFI call on this thread.
 #[no_mangle]
 pub extern "C" fn sub_orthoroute_error() -> *const c_char {
     LAST_MSG.with(|m| m.borrow().as_ptr())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_solve_clears_out_buf() {
+        let mut buf = SubOrthoRouteBuf {
+            data: std::ptr::dangling_mut::<u8>(),
+            len: 9,
+        };
+        let rc = unsafe { sub_orthoroute_solve(0, 1, 4, 1.0, &mut buf) };
+        assert_ne!(rc, SUB_ORTHOROUTE_OK);
+        assert!(buf.data.is_null());
+        assert_eq!(buf.len, 0);
+    }
+
+    #[test]
+    fn verify_recomputes_certificate() {
+        let mut buf = SubOrthoRouteBuf {
+            data: ptr::null_mut(),
+            len: 0,
+        };
+        let rc = unsafe { sub_orthoroute_solve(8, 1, 4, 1.5, &mut buf) };
+        assert_eq!(rc, SUB_ORTHOROUTE_OK, "{}", unsafe {
+            std::ffi::CStr::from_ptr(sub_orthoroute_error()).to_string_lossy()
+        });
+        let mut certified = 0u8;
+        let rc = unsafe { sub_orthoroute_verify(buf.data, buf.len, &mut certified) };
+        assert_eq!(rc, SUB_ORTHOROUTE_OK);
+        unsafe { sub_orthoroute_free(buf) };
+        assert_eq!(certified, 1);
+    }
 }

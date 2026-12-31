@@ -15,5 +15,9 @@ categories = ["command-line-utilities", "algorithms"]
 name = "sub-orthoroute"
 path = "src/main.rs"
 
+[features]
+default = ["simd"]
+simd = ["sub-orthoroute-core/simd"]
+
 [dependencies]
-sub-orthoroute-core = { path = "../sub-orthoroute-core", features = ["std"] }
+sub-orthoroute-core = { path = "../sub-orthoroute-core", default-features = false, features = ["std"] }

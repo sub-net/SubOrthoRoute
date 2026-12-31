@@ -6,7 +6,8 @@
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
-use crate::{CertificateReport, PortGraph, RoutedDiagram};
+use crate::simd;
+use crate::{CertificateReport, NetSpec, NodeSpec, PortGraph, PortSpec, RoutedDiagram, Side};
 
 struct UnionFind {
     parent: Vec<usize>,
@@ -35,55 +36,177 @@ impl UnionFind {
     }
 }
 
-/// Verify all four certificate invariants strictly from emitted geometry.
-pub fn verify_connectivity(graph: &PortGraph, diagram: &RoutedDiagram) -> CertificateReport {
-    // 1. Node-to-node non-overlap check.
-    let mut node_overlaps = 0usize;
-    for i in 0..diagram.nodes.len() {
-        let a = &diagram.nodes[i];
-        let (ax1, ay1) = (a.x as i64 + a.w as i64, a.y as i64 + a.h as i64);
-        for b in &diagram.nodes[i + 1..] {
-            let (bx1, by1) = (b.x as i64 + b.w as i64, b.y as i64 + b.h as i64);
-            if (a.x as i64) < bx1 && ax1 > (b.x as i64) && (a.y as i64) < by1 && ay1 > (b.y as i64)
-            {
-                node_overlaps += 1;
-            }
+fn node_interior_hit(n: &crate::PlacedNode, x0: i32, y0: i32, x1: i32, y1: i32) -> bool {
+    let nx = n.x;
+    let ny = n.y;
+    let nw = n.w;
+    let nh = n.h;
+    let nx0 = nx as i64;
+    let ny0 = ny as i64;
+    let nx1 = nx0 + nw as i64;
+    let ny1 = ny0 + nh as i64;
+    if x0 == x1 {
+        let x = x0 as i64;
+        if x <= nx0 || x >= nx1 {
+            return false;
         }
+        let (a, b) = ((y0.min(y1) as i64), (y0.max(y1) as i64));
+        a.max(ny0) < b.min(ny1)
+            && a < ny1
+            && b > ny0
+            && !(b <= ny0 || a >= ny1)
+            && a.max(ny0 + 1) <= b.min(ny1 - 1)
+    } else if y0 == y1 {
+        let y = y0 as i64;
+        if y <= ny0 || y >= ny1 {
+            return false;
+        }
+        let (a, b) = ((x0.min(x1) as i64), (x0.max(x1) as i64));
+        a.max(nx0 + 1) <= b.min(nx1 - 1)
+    } else {
+        true
     }
+}
 
-    // 2. Illegal shared non-bus segments check (collinear overlap on same layer across nets).
-    let mut illegal_shared = 0usize;
-    for i in 0..diagram.segments.len() {
-        let s1 = &diagram.segments[i];
-        if (s1.flags & 1) != 0 {
+fn count_node_overlaps(diagram: &RoutedDiagram) -> usize {
+    let n = diagram.nodes.len();
+    if n < 2 {
+        return 0;
+    }
+    let mut xs = Vec::with_capacity(n);
+    let mut ys = Vec::with_capacity(n);
+    let mut xe = Vec::with_capacity(n);
+    let mut ye = Vec::with_capacity(n);
+    for node in &diagram.nodes {
+        xs.push(node.x);
+        ys.push(node.y);
+        xe.push(node.x.saturating_add(node.w as i32));
+        ye.push(node.y.saturating_add(node.h as i32));
+    }
+    simd::count_aabb_overlaps(&xs, &ys, &xe, &ye)
+}
+
+type IntervalItem = (i32, i32, u32, u8);
+type IntervalGroups = BTreeMap<(i32, u8), Vec<IntervalItem>>;
+
+fn count_illegal_shared(diagram: &RoutedDiagram) -> usize {
+    let mut groups_h: IntervalGroups = BTreeMap::new();
+    let mut groups_v: IntervalGroups = BTreeMap::new();
+    for s in &diagram.segments {
+        if s.x0 != s.x1 && s.y0 != s.y1 {
             continue;
         }
-        let h1 = s1.y0 == s1.y1;
-        for s2 in &diagram.segments[i + 1..] {
-            if (s2.flags & 1) != 0 || s1.layer != s2.layer || s1.net_id == s2.net_id {
-                continue;
-            }
-            let h2 = s2.y0 == s2.y1;
-            if h1 && h2 && s1.y0 == s2.y0 {
-                let (a0, a1) = (s1.x0.min(s1.x1), s1.x0.max(s1.x1));
-                let (b0, b1) = (s2.x0.min(s2.x1), s2.x0.max(s2.x1));
-                if a0.max(b0) < a1.min(b1) {
-                    illegal_shared += 1;
-                }
-            } else if !h1 && !h2 && s1.x0 == s2.x0 {
-                let (a0, a1) = (s1.y0.min(s1.y1), s1.y0.max(s1.y1));
-                let (b0, b1) = (s2.y0.min(s2.y1), s2.y0.max(s2.y1));
-                if a0.max(b0) < a1.min(b1) {
-                    illegal_shared += 1;
-                }
+        if s.y0 == s.y1 {
+            let (lo, hi) = (s.x0.min(s.x1), s.x0.max(s.x1));
+            groups_h
+                .entry((s.y0, s.layer))
+                .or_default()
+                .push((lo, hi, s.net_id, s.flags));
+        } else {
+            let (lo, hi) = (s.y0.min(s.y1), s.y0.max(s.y1));
+            groups_v
+                .entry((s.x0, s.layer))
+                .or_default()
+                .push((lo, hi, s.net_id, s.flags));
+        }
+    }
+    let mut illegal = 0usize;
+    for list in groups_h.values().chain(groups_v.values()) {
+        illegal += simd::count_illegal_interval_overlaps(list);
+    }
+    illegal
+}
+
+fn count_wire_node_hits(diagram: &RoutedDiagram) -> usize {
+    let mut hits = 0usize;
+    for s in &diagram.segments {
+        for n in &diagram.nodes {
+            if node_interior_hit(n, s.x0, s.y0, s.x1, s.y1) {
+                hits += 1;
             }
         }
     }
+    hits
+}
 
-    // 3. Reconstruct electrical/logical nodes strictly from geometric incidence:
-    //    (x, y, layer) keys merged by segment endpoints, T-junctions on collinear segments, and vias.
+/// Rebuild a `PortGraph` from decoded geometry so CLI/FFI verify can recompute the certificate.
+pub fn reconstruct_graph(diagram: &RoutedDiagram) -> PortGraph {
+    let nodes = diagram
+        .nodes
+        .iter()
+        .map(|n| NodeSpec {
+            id: n.id,
+            parent_id: n.parent_id,
+            width: n.w,
+            height: n.h,
+            kind: n.kind,
+            depth_priority: n.rank_score / 1000,
+        })
+        .collect();
+    let ports = diagram
+        .ports
+        .iter()
+        .map(|p| PortSpec {
+            id: p.id,
+            node_id: p.node_id,
+            side: p.side,
+            offset: p.offset,
+            group_id: p.group_id,
+            fixed_order: (p.flags & 1) != 0,
+        })
+        .collect();
+
+    let mut nets = Vec::with_capacity(diagram.nets.len());
+    for net in &diagram.nets {
+        let start = net.seg_start as usize;
+        let end = start
+            .saturating_add(net.seg_count as usize)
+            .min(diagram.segments.len());
+        let segs = &diagram.segments[start.min(diagram.segments.len())..end];
+        let mut port_ids = Vec::new();
+        for p in &diagram.ports {
+            let touches = segs.iter().any(|s| {
+                let (x0, x1) = (s.x0.min(s.x1), s.x0.max(s.x1));
+                let (y0, y1) = (s.y0.min(s.y1), s.y0.max(s.y1));
+                p.x >= x0
+                    && p.x <= x1
+                    && p.y >= y0
+                    && p.y <= y1
+                    && ((s.y0 == s.y1 && p.y == s.y0) || (s.x0 == s.x1 && p.x == s.x0))
+            }) || diagram
+                .vias
+                .iter()
+                .any(|v| v.net_id == net.net_id && v.x == p.x && v.y == p.y);
+            if touches {
+                port_ids.push(p.id);
+            }
+        }
+        port_ids.sort_unstable();
+        port_ids.dedup();
+        nets.push(NetSpec {
+            id: net.net_id,
+            port_ids,
+            kind: net.kind,
+            preferred_layer: net.layer,
+        });
+    }
+    PortGraph { nodes, ports, nets }
+}
+
+/// Verify a decoded diagram by reconstructing net membership from geometry.
+pub fn verify_routed_diagram(diagram: &RoutedDiagram) -> CertificateReport {
+    let graph = reconstruct_graph(diagram);
+    verify_connectivity(&graph, diagram)
+}
+
+/// Verify all certificate invariants strictly from emitted geometry.
+pub fn verify_connectivity(graph: &PortGraph, diagram: &RoutedDiagram) -> CertificateReport {
+    let node_overlaps = count_node_overlaps(diagram);
+    let illegal_shared = count_illegal_shared(diagram);
+    let wire_node_hits = count_wire_node_hits(diagram);
+
     let mut point_id: BTreeMap<(i32, i32, u8), usize> = BTreeMap::new();
-    let mut get_id = |pt: (i32, i32, u8)| -> usize {
+    fn get_id(point_id: &mut BTreeMap<(i32, i32, u8), usize>, pt: (i32, i32, u8)) -> usize {
         if let Some(&id) = point_id.get(&pt) {
             id
         } else {
@@ -91,33 +214,72 @@ pub fn verify_connectivity(graph: &PortGraph, diagram: &RoutedDiagram) -> Certif
             point_id.insert(pt, id);
             id
         }
-    };
+    }
     let mut pairs_to_union: Vec<(usize, usize)> = Vec::new();
     for s in &diagram.segments {
-        let a = get_id((s.x0, s.y0, s.layer));
-        let b = get_id((s.x1, s.y1, s.layer));
+        let a = get_id(&mut point_id, (s.x0, s.y0, s.layer));
+        let b = get_id(&mut point_id, (s.x1, s.y1, s.layer));
         pairs_to_union.push((a, b));
     }
     for v in &diagram.vias {
-        let a = get_id((v.x, v.y, v.from_layer));
-        let b = get_id((v.x, v.y, v.to_layer));
+        let a = get_id(&mut point_id, (v.x, v.y, v.from_layer));
+        let b = get_id(&mut point_id, (v.x, v.y, v.to_layer));
         pairs_to_union.push((a, b));
     }
-    // Also union every segment endpoint/via that lies strictly on the interior of a same-layer segment.
-    let all_pts: Vec<(i32, i32, u8)> = point_id.keys().copied().collect();
+
+    // Index points by (layer, axis) so T-junction tests are not O(s·p).
+    let mut pts_on_h: BTreeMap<(i32, u8), Vec<(i32, usize)>> = BTreeMap::new();
+    let mut pts_on_v: BTreeMap<(i32, u8), Vec<(i32, usize)>> = BTreeMap::new();
+    for (&(px, py, pl), &id) in &point_id {
+        pts_on_h.entry((py, pl)).or_default().push((px, id));
+        pts_on_v.entry((px, pl)).or_default().push((py, id));
+    }
     for s in &diagram.segments {
         let seg_pt = point_id[&(s.x0, s.y0, s.layer)];
-        let (x0, x1) = (s.x0.min(s.x1), s.x0.max(s.x1));
-        let (y0, y1) = (s.y0.min(s.y1), s.y0.max(s.y1));
-        for &(px, py, pl) in &all_pts {
-            if pl == s.layer
-                && px >= x0
-                && px <= x1
-                && py >= y0
-                && py <= y1
-                && ((s.y0 == s.y1 && py == s.y0) || (s.x0 == s.x1 && px == s.x0))
-            {
-                pairs_to_union.push((seg_pt, point_id[&(px, py, pl)]));
+        if s.y0 == s.y1 {
+            let (x0, x1) = (s.x0.min(s.x1), s.x0.max(s.x1));
+            if let Some(list) = pts_on_h.get(&(s.y0, s.layer)) {
+                for &(px, id) in list {
+                    if px >= x0 && px <= x1 {
+                        pairs_to_union.push((seg_pt, id));
+                    }
+                }
+            }
+        } else if s.x0 == s.x1 {
+            let (y0, y1) = (s.y0.min(s.y1), s.y0.max(s.y1));
+            if let Some(list) = pts_on_v.get(&(s.x0, s.layer)) {
+                for &(py, id) in list {
+                    if py >= y0 && py <= y1 {
+                        pairs_to_union.push((seg_pt, id));
+                    }
+                }
+            }
+        }
+    }
+
+    // Same-layer perpendicular crossings of different nets are shorts.
+    let mut horiz: Vec<&crate::WireSegment> = Vec::new();
+    let mut vert: Vec<&crate::WireSegment> = Vec::new();
+    for s in &diagram.segments {
+        if s.y0 == s.y1 && s.x0 != s.x1 {
+            horiz.push(s);
+        } else if s.x0 == s.x1 && s.y0 != s.y1 {
+            vert.push(s);
+        }
+    }
+    for h in &horiz {
+        let (hx0, hx1) = (h.x0.min(h.x1), h.x0.max(h.x1));
+        for v in &vert {
+            if h.layer != v.layer || h.net_id == v.net_id {
+                continue;
+            }
+            let (vy0, vy1) = (v.y0.min(v.y1), v.y0.max(v.y1));
+            if v.x0 >= hx0 && v.x0 <= hx1 && h.y0 >= vy0 && h.y0 <= vy1 {
+                let a = get_id(&mut point_id, (v.x0, h.y0, h.layer));
+                let b = point_id[&(h.x0, h.y0, h.layer)];
+                pairs_to_union.push((a, b));
+                let c = point_id[&(v.x0, v.y0, v.layer)];
+                pairs_to_union.push((a, c));
             }
         }
     }
@@ -127,7 +289,6 @@ pub fn verify_connectivity(graph: &PortGraph, diagram: &RoutedDiagram) -> Certif
         uf.union(a, b);
     }
 
-    // Map each port ID to the union-find root(s) present at its geometric (x, y) across layers.
     let mut port_roots: BTreeMap<u32, usize> = BTreeMap::new();
     let mut dangling_stubs = 0usize;
     let port_xy: BTreeMap<u32, (i32, i32)> =
@@ -154,10 +315,8 @@ pub fn verify_connectivity(graph: &PortGraph, diagram: &RoutedDiagram) -> Certif
         }
     }
 
-    // Check exact partition match: every net shares one component, distinct nets stay disjoint.
     let mut missing_links = 0usize;
     let mut unintended_shorts = 0usize;
-    let mut net_root: BTreeMap<u32, usize> = BTreeMap::new();
     let mut root_owner: BTreeMap<usize, u32> = BTreeMap::new();
     for net in &graph.nets {
         if net.port_ids.len() < 2 {
@@ -168,7 +327,6 @@ pub fn verify_connectivity(graph: &PortGraph, diagram: &RoutedDiagram) -> Certif
             match (expected, port_roots.get(&pid).copied()) {
                 (None, Some(r)) => {
                     expected = Some(r);
-                    net_root.insert(net.id, r);
                     if let Some(&prev_net) = root_owner.get(&r) {
                         if prev_net != net.id {
                             unintended_shorts += 1;
@@ -183,13 +341,13 @@ pub fn verify_connectivity(graph: &PortGraph, diagram: &RoutedDiagram) -> Certif
             }
         }
     }
-    let _ = net_root;
 
     let certified = missing_links == 0
         && unintended_shorts == 0
         && node_overlaps == 0
         && illegal_shared == 0
-        && dangling_stubs == 0;
+        && dangling_stubs == 0
+        && wire_node_hits == 0;
 
     CertificateReport {
         certified,
@@ -198,5 +356,11 @@ pub fn verify_connectivity(graph: &PortGraph, diagram: &RoutedDiagram) -> Certif
         node_overlaps,
         illegal_shared_segments: illegal_shared,
         dangling_stubs,
+        wire_node_hits,
     }
+}
+
+#[allow(dead_code)]
+fn _side_keep() -> Side {
+    Side::North
 }

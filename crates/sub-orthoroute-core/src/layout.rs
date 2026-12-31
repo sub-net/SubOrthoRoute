@@ -9,6 +9,10 @@ use alloc::vec::Vec;
 
 use crate::{PlacedNode, PlacedPort, PortGraph, RouteError, RouteOptions, Side};
 
+fn u32_to_i32(v: u32) -> Result<i32, RouteError> {
+    i32::try_from(v).map_err(|_| RouteError::InvalidGraph)
+}
+
 /// Validate input graph integrity (no duplicates, positive sizes, known port/node refs).
 pub fn validate_graph(graph: &PortGraph) -> Result<(), RouteError> {
     let mut node_ids = BTreeSet::new();
@@ -18,6 +22,30 @@ pub fn validate_graph(graph: &PortGraph) -> Result<(), RouteError> {
         }
         if n.width == 0 || n.height == 0 {
             return Err(RouteError::ZeroSizeNode);
+        }
+        let _ = u32_to_i32(n.width)?;
+        let _ = u32_to_i32(n.height)?;
+    }
+    for n in &graph.nodes {
+        if n.parent_id != u32::MAX && !node_ids.contains(&n.parent_id) {
+            return Err(RouteError::InvalidGraph);
+        }
+        if n.parent_id == n.id {
+            return Err(RouteError::InvalidGraph);
+        }
+    }
+    // Parent cycles are illegal.
+    for n in &graph.nodes {
+        let mut seen = BTreeSet::new();
+        let mut cur = n.parent_id;
+        while cur != u32::MAX {
+            if !seen.insert(cur) {
+                return Err(RouteError::InvalidGraph);
+            }
+            let Some(p) = graph.nodes.iter().find(|x| x.id == cur) else {
+                break;
+            };
+            cur = p.parent_id;
         }
     }
     let mut port_ids = BTreeSet::new();
@@ -71,6 +99,116 @@ pub fn count_layer_crossings(
 /// Output of Stages 1 and 2 placement.
 pub type LayoutResult = (Vec<PlacedNode>, Vec<PlacedPort>, i32, i32, usize);
 
+fn barycenter_cached(nbrs: Option<&Vec<u32>>, pos: &BTreeMap<u32, usize>) -> f32 {
+    let Some(list) = nbrs else {
+        return f32::MAX / 2.0;
+    };
+    let mut sum = 0.0f32;
+    let mut cnt = 0usize;
+    for &nb in list {
+        if let Some(&p) = pos.get(&nb) {
+            sum += p as f32;
+            cnt += 1;
+        }
+    }
+    if cnt == 0 {
+        f32::MAX / 2.0
+    } else {
+        sum / (cnt as f32)
+    }
+}
+
+fn nest_children(
+    graph: &PortGraph,
+    node_map: &BTreeMap<u32, usize>,
+    coords: &mut BTreeMap<u32, (i32, i32)>,
+    sizes: &mut BTreeMap<u32, (u32, u32)>,
+) {
+    let mut children: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for n in &graph.nodes {
+        if n.parent_id != u32::MAX {
+            children.entry(n.parent_id).or_default().push(n.id);
+        }
+    }
+    for list in children.values_mut() {
+        list.sort_unstable();
+    }
+
+    let mut order: Vec<u32> = graph.nodes.iter().map(|n| n.id).collect();
+    order.sort_by_key(|id| {
+        let mut depth = 0u32;
+        let mut cur = graph.nodes[node_map[id]].parent_id;
+        while cur != u32::MAX {
+            depth += 1;
+            cur = graph.nodes[node_map[&cur]].parent_id;
+        }
+        core::cmp::Reverse(depth)
+    });
+
+    for id in order {
+        let Some(kids) = children.get(&id) else {
+            continue;
+        };
+        if kids.is_empty() {
+            continue;
+        }
+        let (px, py) = coords[&id];
+        let pad = 2i32;
+        let mut min_x = i32::MAX;
+        let mut min_y = i32::MAX;
+        let mut max_x = i32::MIN;
+        let mut max_y = i32::MIN;
+        for &kid in kids {
+            let (kx, ky) = coords[&kid];
+            let (kw, kh) = sizes[&kid];
+            min_x = min_x.min(kx);
+            min_y = min_y.min(ky);
+            max_x = max_x.max(kx.saturating_add(kw as i32));
+            max_y = max_y.max(ky.saturating_add(kh as i32));
+        }
+        let dx = (px + pad) - min_x;
+        let dy = (py + pad) - min_y;
+        for &kid in kids {
+            let (kx, ky) = coords[&kid];
+            coords.insert(kid, (kx.saturating_add(dx), ky.saturating_add(dy)));
+        }
+        let need_w = (max_x - min_x + pad * 2).max(1) as u32;
+        let need_h = (max_y - min_y + pad * 2).max(1) as u32;
+        let (ow, oh) = sizes[&id];
+        sizes.insert(id, (ow.max(need_w), oh.max(need_h)));
+    }
+}
+
+fn separate_overlaps(coords: &mut BTreeMap<u32, (i32, i32)>, sizes: &BTreeMap<u32, (u32, u32)>) {
+    let mut ids: Vec<u32> = coords.keys().copied().collect();
+    ids.sort_unstable();
+    for _ in 0..ids.len().saturating_mul(2).max(1) {
+        let mut moved = false;
+        for i in 0..ids.len() {
+            for j in (i + 1)..ids.len() {
+                let a = ids[i];
+                let b = ids[j];
+                let (ax, ay) = coords[&a];
+                let (bx, by) = coords[&b];
+                let (aw, ah) = sizes[&a];
+                let (bw, bh) = sizes[&b];
+                let ax1 = ax.saturating_add(aw as i32);
+                let ay1 = ay.saturating_add(ah as i32);
+                let bx1 = bx.saturating_add(bw as i32);
+                let by1 = by.saturating_add(bh as i32);
+                if ax < bx1 && ax1 > bx && ay < by1 && ay1 > by {
+                    let nx = ax1.saturating_add(2);
+                    coords.insert(b, (nx, by));
+                    moved = true;
+                }
+            }
+        }
+        if !moved {
+            break;
+        }
+    }
+}
+
 /// Run Stages 1 and 2, returning non-overlapping nodes, placed ports (with contiguous
 /// port groups), layout bounds, and intra-layer crossing estimate.
 pub fn compute_layout(graph: &PortGraph, opts: &RouteOptions) -> Result<LayoutResult, RouteError> {
@@ -78,8 +216,8 @@ pub fn compute_layout(graph: &PortGraph, opts: &RouteOptions) -> Result<LayoutRe
     if graph.nodes.is_empty() {
         return Ok((Vec::new(), Vec::new(), 0, 0, 0));
     }
+    let pitch = u32_to_i32(opts.channel_pitch.max(2))?;
 
-    // Index nodes and ports deterministically.
     let mut node_map: BTreeMap<u32, usize> = BTreeMap::new();
     for (i, n) in graph.nodes.iter().enumerate() {
         node_map.insert(n.id, i);
@@ -91,13 +229,17 @@ pub fn compute_layout(graph: &PortGraph, opts: &RouteOptions) -> Result<LayoutRe
         port_idx_map.insert(p.id, i);
     }
 
-    // Build sorted undirected adjacency and net degree per node.
     let mut adj: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
     let mut degree: BTreeMap<u32, u32> = BTreeMap::new();
     let mut raw_edges: Vec<(u32, u32)> = Vec::new();
     for n in &graph.nodes {
         adj.insert(n.id, Vec::new());
         degree.insert(n.id, 0);
+        if n.parent_id != u32::MAX {
+            adj.entry(n.id).or_default().push(n.parent_id);
+            adj.entry(n.parent_id).or_default().push(n.id);
+            raw_edges.push((n.parent_id, n.id));
+        }
     }
     for net in &graph.nets {
         if net.port_ids.len() < 2 {
@@ -120,7 +262,6 @@ pub fn compute_layout(graph: &PortGraph, opts: &RouteOptions) -> Result<LayoutRe
         list.dedup();
     }
 
-    // 1a. Deterministic BFS edge orientation + greedy feedback-arc cycle breaking.
     let mut visited: BTreeSet<u32> = BTreeSet::new();
     let mut bfs_order: Vec<u32> = Vec::with_capacity(graph.nodes.len());
     let mut root_ids: Vec<u32> = graph.nodes.iter().map(|n| n.id).collect();
@@ -158,7 +299,13 @@ pub fn compute_layout(graph: &PortGraph, opts: &RouteOptions) -> Result<LayoutRe
     dir_edges.sort_unstable();
     dir_edges.dedup();
 
-    // 1b. Longest-path layer assignment on the oriented DAG.
+    let mut incoming: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    let mut outgoing: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for &(u, v) in &dir_edges {
+        outgoing.entry(u).or_default().push(v);
+        incoming.entry(v).or_default().push(u);
+    }
+
     let mut rank: BTreeMap<u32, usize> = BTreeMap::new();
     for &nid in &bfs_order {
         rank.insert(nid, 0);
@@ -187,7 +334,6 @@ pub fn compute_layout(graph: &PortGraph, opts: &RouteOptions) -> Result<LayoutRe
         layer.sort_unstable();
     }
 
-    // 1c. Alternating top-down / bottom-up barycenter crossing minimization (>= 12 passes).
     let passes = opts.barycenter_passes.max(12);
     for pass in 0..passes {
         if pass % 2 == 0 {
@@ -198,8 +344,8 @@ pub fn compute_layout(graph: &PortGraph, opts: &RouteOptions) -> Result<LayoutRe
                     .map(|(i, &id)| (id, i))
                     .collect();
                 layers[r].sort_by(|&a, &b| {
-                    let ba = barycenter(a, &dir_edges, &prev_pos, true);
-                    let bb = barycenter(b, &dir_edges, &prev_pos, true);
+                    let ba = barycenter_cached(incoming.get(&a), &prev_pos);
+                    let bb = barycenter_cached(incoming.get(&b), &prev_pos);
                     ba.total_cmp(&bb).then_with(|| a.cmp(&b))
                 });
             }
@@ -211,19 +357,17 @@ pub fn compute_layout(graph: &PortGraph, opts: &RouteOptions) -> Result<LayoutRe
                     .map(|(i, &id)| (id, i))
                     .collect();
                 layers[r].sort_by(|&a, &b| {
-                    let ba = barycenter(a, &dir_edges, &next_pos, false);
-                    let bb = barycenter(b, &dir_edges, &next_pos, false);
+                    let ba = barycenter_cached(outgoing.get(&a), &next_pos);
+                    let bb = barycenter_cached(outgoing.get(&b), &next_pos);
                     ba.total_cmp(&bb).then_with(|| a.cmp(&b))
                 });
             }
         }
     }
 
-    // 2. ARCOL soft aspect-ratio layer wrapping & spacing selection.
-    let gap_x = (opts.channel_pitch.max(2) as i32) * 3;
-    let gap_y = (opts.channel_pitch.max(2) as i32) * 3;
+    let gap_x = pitch.checked_mul(3).ok_or(RouteError::InvalidGraph)?;
+    let gap_y = gap_x;
 
-    // Flatten layers if target aspect ratio strongly asks for wide or tall proportions.
     let mut grid_rows: Vec<Vec<u32>> = if opts.target_aspect_ratio > 0.0
         && opts.target_aspect_ratio.is_finite()
     {
@@ -247,8 +391,8 @@ pub fn compute_layout(graph: &PortGraph, opts: &RouteOptions) -> Result<LayoutRe
         layers.clone()
     };
 
-    // Place nodes strictly separated by gap_x and gap_y, centering rows when unconstrained.
     let mut node_coords: BTreeMap<u32, (i32, i32)> = BTreeMap::new();
+    let mut sizes: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
     let mut cur_y = gap_y;
     let mut max_w = 0i32;
     for row in &mut grid_rows {
@@ -257,21 +401,40 @@ pub fn compute_layout(graph: &PortGraph, opts: &RouteOptions) -> Result<LayoutRe
         for &nid in row.iter() {
             let n = &graph.nodes[node_map[&nid]];
             node_coords.insert(nid, (cur_x, cur_y));
-            cur_x += (n.width as i32) + gap_x;
-            row_h = row_h.max(n.height as i32);
+            sizes.insert(nid, (n.width, n.height));
+            let w = u32_to_i32(n.width)?;
+            let h = u32_to_i32(n.height)?;
+            cur_x = cur_x
+                .checked_add(w)
+                .and_then(|v| v.checked_add(gap_x))
+                .ok_or(RouteError::InvalidGraph)?;
+            row_h = row_h.max(h);
         }
         max_w = max_w.max(cur_x);
-        cur_y += row_h + gap_y;
+        cur_y = cur_y
+            .checked_add(row_h)
+            .and_then(|v| v.checked_add(gap_y))
+            .ok_or(RouteError::InvalidGraph)?;
     }
-    let bounds_w = max_w.max(gap_x);
-    let bounds_h = cur_y.max(gap_y);
 
-    // Build PlacedNode records sorted by ID.
+    nest_children(graph, &node_map, &mut node_coords, &mut sizes);
+    separate_overlaps(&mut node_coords, &sizes);
+
+    let mut bounds_w = gap_x;
+    let mut bounds_h = gap_y;
+    for (&id, &(x, y)) in &node_coords {
+        let (w, h) = sizes[&id];
+        bounds_w = bounds_w.max(x.saturating_add(w as i32).saturating_add(gap_x));
+        bounds_h = bounds_h.max(y.saturating_add(h as i32).saturating_add(gap_y));
+    }
+    let _ = max_w;
+
     let mut placed_nodes: Vec<PlacedNode> = graph
         .nodes
         .iter()
         .map(|n| {
             let (x, y) = node_coords[&n.id];
+            let (w, h) = sizes[&n.id];
             let deg = degree.get(&n.id).copied().unwrap_or(0);
             let rank_score = n.depth_priority.saturating_mul(1000).saturating_add(deg);
             PlacedNode {
@@ -279,8 +442,8 @@ pub fn compute_layout(graph: &PortGraph, opts: &RouteOptions) -> Result<LayoutRe
                 parent_id: n.parent_id,
                 x,
                 y,
-                w: n.width,
-                h: n.height,
+                w,
+                h,
                 kind: n.kind,
                 rank_score,
             }
@@ -288,7 +451,6 @@ pub fn compute_layout(graph: &PortGraph, opts: &RouteOptions) -> Result<LayoutRe
         .collect();
     placed_nodes.sort_unstable_by_key(|n| n.id);
 
-    // Build neighbor barycenter lookup per port for contiguous port-group permutation.
     let mut port_neighbor_pos: BTreeMap<u32, Vec<f32>> = BTreeMap::new();
     for net in &graph.nets {
         for &pid in &net.port_ids {
@@ -307,7 +469,6 @@ pub fn compute_layout(graph: &PortGraph, opts: &RouteOptions) -> Result<LayoutRe
         }
     }
 
-    // Group ports by (node_id, side) and permute free ports inside each contiguous group_id.
     let mut ports_by_ns: BTreeMap<(u32, Side), Vec<usize>> = BTreeMap::new();
     for (i, p) in graph.ports.iter().enumerate() {
         ports_by_ns.entry((p.node_id, p.side)).or_default().push(i);
@@ -315,10 +476,9 @@ pub fn compute_layout(graph: &PortGraph, opts: &RouteOptions) -> Result<LayoutRe
 
     let mut placed_ports: Vec<PlacedPort> = Vec::with_capacity(graph.ports.len());
     for ((nid, side), indices) in ports_by_ns {
-        let n = &graph.nodes[node_map[&nid]];
         let (nx, ny) = node_coords[&nid];
+        let (nw, nh) = sizes[&nid];
 
-        // Partition into contiguous groups keyed by group_id (sorted deterministically).
         let mut groups: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
         for idx in indices {
             let gid = graph.ports[idx].group_id;
@@ -343,23 +503,39 @@ pub fn compute_layout(graph: &PortGraph, opts: &RouteOptions) -> Result<LayoutRe
             ordered.extend(gports);
         }
 
-        // Assign distinct integer coordinates along the node boundary, expanding spacing if needed.
-        let side_len = match side {
-            Side::North | Side::South => n.width,
-            Side::East | Side::West => n.height,
+        let mut side_len = match side {
+            Side::North | Side::South => nw,
+            Side::East | Side::West => nh,
         };
         let count = ordered.len() as u32;
+        if count + 1 > side_len {
+            side_len = count + 1;
+            if let Some(node) = placed_nodes.iter_mut().find(|n| n.id == nid) {
+                match side {
+                    Side::North | Side::South => node.w = node.w.max(side_len),
+                    Side::East | Side::West => node.h = node.h.max(side_len),
+                }
+            }
+        }
+        let mut used_off = BTreeSet::new();
         for (slot_i, p_idx) in ordered.into_iter().enumerate() {
             let p = &graph.ports[p_idx];
-            let step_off = ((slot_i as u32) + 1)
+            let mut step_off = ((slot_i as u32) + 1)
                 .saturating_mul(side_len)
                 .saturating_div(count.saturating_add(1))
                 .clamp(1, side_len.saturating_sub(1).max(1));
+            while !used_off.insert(step_off) {
+                step_off = step_off.saturating_add(1);
+                if step_off >= side_len {
+                    step_off = 1;
+                    break;
+                }
+            }
             let (px, py) = match side {
                 Side::North => (nx + step_off as i32, ny),
-                Side::South => (nx + step_off as i32, ny + n.height as i32),
+                Side::South => (nx + step_off as i32, ny + nh as i32),
                 Side::West => (nx, ny + step_off as i32),
-                Side::East => (nx + n.width as i32, ny + step_off as i32),
+                Side::East => (nx + nw as i32, ny + step_off as i32),
             };
             placed_ports.push(PlacedPort {
                 id: p.id,
@@ -375,7 +551,6 @@ pub fn compute_layout(graph: &PortGraph, opts: &RouteOptions) -> Result<LayoutRe
     }
     placed_ports.sort_unstable_by_key(|p| p.id);
 
-    // Count intra-layer crossings from placed port coordinates along adjacent layers.
     let mut total_crossings = 0usize;
     let p_by_id: BTreeMap<u32, &PlacedPort> = placed_ports.iter().map(|p| (p.id, p)).collect();
     let mut port_edges: Vec<(i32, i32, usize)> = Vec::new();
@@ -412,32 +587,6 @@ pub fn compute_layout(graph: &PortGraph, opts: &RouteOptions) -> Result<LayoutRe
         bounds_h,
         total_crossings,
     ))
-}
-
-#[inline]
-fn barycenter(node: u32, edges: &[(u32, u32)], pos: &BTreeMap<u32, usize>, incoming: bool) -> f32 {
-    let mut sum = 0.0f32;
-    let mut cnt = 0usize;
-    for &(u, v) in edges {
-        let nbr = if incoming && v == node {
-            Some(u)
-        } else if !incoming && u == node {
-            Some(v)
-        } else {
-            None
-        };
-        if let Some(nb) = nbr {
-            if let Some(&p) = pos.get(&nb) {
-                sum += p as f32;
-                cnt += 1;
-            }
-        }
-    }
-    if cnt == 0 {
-        f32::MAX / 2.0
-    } else {
-        sum / (cnt as f32)
-    }
 }
 
 #[inline]

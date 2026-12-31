@@ -15,5 +15,9 @@ categories = ["algorithms", "api-bindings"]
 name = "sub_orthoroute"
 crate-type = ["cdylib", "staticlib", "rlib"]
 
+[features]
+default = ["simd"]
+simd = ["sub-orthoroute-core/simd"]
+
 [dependencies]
-sub-orthoroute-core = { path = "../sub-orthoroute-core", features = ["std"] }
+sub-orthoroute-core = { path = "../sub-orthoroute-core", default-features = false, features = ["std"] }
