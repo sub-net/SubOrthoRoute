@@ -725,10 +725,24 @@ pub fn layout_and_route(
     let port_map: BTreeMap<u32, PlacedPort> = ports.iter().map(|&p| (p.id, p)).collect();
     // Parent containers are not solid obstacles. Wires may run inside a parent
     // while still avoiding child interiors.
+    let mut id_to_idx: BTreeMap<u32, usize> = BTreeMap::new();
+    for (i, n) in nodes.iter().enumerate() {
+        id_to_idx.insert(n.id, i);
+    }
+    let mut is_parent = vec![false; nodes.len()];
+    for n in &nodes {
+        if n.parent_id != u32::MAX {
+            if let Some(&p) = id_to_idx.get(&n.parent_id) {
+                is_parent[p] = true;
+            }
+        }
+    }
     let obstacles: Vec<PlacedNode> = nodes
         .iter()
         .copied()
-        .filter(|n| !nodes.iter().any(|c| c.parent_id == n.id))
+        .enumerate()
+        .filter(|(i, _)| !is_parent[*i])
+        .map(|(_, n)| n)
         .collect();
 
     let mut routed_nets: Vec<RoutedNet> = Vec::with_capacity(graph.nets.len());
