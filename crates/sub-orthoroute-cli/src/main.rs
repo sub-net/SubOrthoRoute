@@ -8,8 +8,48 @@ use std::time::Instant;
 use sub_orthoroute_core::{
     decode_sor1, encode_sor1, layout_and_route, parse_sor1_header, try_build_tile_pyramid,
     verify_connectivity, verify_routed_diagram, NetSpec, NodeSpec, PortGraph, PortSpec, RouteMode,
-    RouteOptions, Side, FLAG_CERTIFIED, MAX_ZOOM,
+    RouteOptions, RoutedDiagram, Side, FLAG_CERTIFIED, MAX_ZOOM,
 };
+
+const SVG_SCALE: i64 = 10;
+const SVG_PAD: i64 = 2;
+
+fn svg_i32(v: i32) -> i64 {
+    i64::from(v) * SVG_SCALE
+}
+
+fn svg_u32(v: u32) -> i64 {
+    i64::from(v) * SVG_SCALE
+}
+
+fn diagram_to_svg(diag: &RoutedDiagram) -> String {
+    let vb_w = i64::from(diag.bounds_w) * SVG_SCALE + SVG_PAD * 2;
+    let vb_h = i64::from(diag.bounds_h) * SVG_SCALE + SVG_PAD * 2;
+    let mut svg = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"-{SVG_PAD} -{SVG_PAD} {vb_w} {vb_h}\">\n"
+    );
+    for s in &diag.segments {
+        let color = if s.layer == 0 { "#0b5" } else { "#06c" };
+        svg.push_str(&format!(
+            "<line x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"{color}\" stroke-width=\"2\"/>\n",
+            svg_i32(s.x0),
+            svg_i32(s.y0),
+            svg_i32(s.x1),
+            svg_i32(s.y1)
+        ));
+    }
+    for n in &diag.nodes {
+        svg.push_str(&format!(
+            "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" fill=\"#eee\" stroke=\"#222\"/>\n",
+            svg_i32(n.x),
+            svg_i32(n.y),
+            svg_u32(n.w),
+            svg_u32(n.h)
+        ));
+    }
+    svg.push_str("</svg>\n");
+    svg
+}
 
 fn usage() -> ! {
     eprintln!(
@@ -182,33 +222,7 @@ fn main() {
             }
             let diag = decode_sor1(&fs::read(&in_path).unwrap_or_else(|e| die(&e.to_string())))
                 .unwrap_or_else(|e| die(&e.to_string()));
-            let scale = 10;
-            let pad = 2;
-            let vb_w = diag.bounds_w.saturating_mul(scale).saturating_add(pad * 2);
-            let vb_h = diag.bounds_h.saturating_mul(scale).saturating_add(pad * 2);
-            let mut svg = format!(
-                "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"-{pad} -{pad} {vb_w} {vb_h}\">\n"
-            );
-            for s in &diag.segments {
-                let color = if s.layer == 0 { "#0b5" } else { "#06c" };
-                svg.push_str(&format!(
-                    "<line x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" stroke=\"{color}\" stroke-width=\"2\"/>\n",
-                    s.x0 * scale,
-                    s.y0 * scale,
-                    s.x1 * scale,
-                    s.y1 * scale
-                ));
-            }
-            for n in &diag.nodes {
-                svg.push_str(&format!(
-                    "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" fill=\"#eee\" stroke=\"#222\"/>\n",
-                    n.x * scale,
-                    n.y * scale,
-                    (n.w as i32) * scale,
-                    (n.h as i32) * scale
-                ));
-            }
-            svg.push_str("</svg>\n");
+            let svg = diagram_to_svg(&diag);
             fs::write(&out_path, svg).unwrap_or_else(|e| die(&e.to_string()));
             println!("wrote {out_path}");
         }
@@ -325,5 +339,33 @@ fn main() {
             }
         }
         _ => usage(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn svg_wide_node_does_not_panic() {
+        let g = PortGraph {
+            nodes: vec![NodeSpec {
+                id: 0,
+                parent_id: u32::MAX,
+                width: 220_000_000,
+                height: 4,
+                kind: 0,
+                depth_priority: 0,
+            }],
+            ports: Vec::new(),
+            nets: Vec::new(),
+        };
+        let diag = layout_and_route(&g, &RouteOptions::default()).expect("wide node layout");
+        let svg = diagram_to_svg(&diag);
+        assert!(
+            svg.contains("width=\"2200000000\""),
+            "scaled width missing from SVG: {svg}"
+        );
+        assert!(svg.contains("viewBox="), "{svg}");
     }
 }

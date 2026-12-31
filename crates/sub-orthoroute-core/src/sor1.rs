@@ -396,6 +396,9 @@ pub fn decode_sor1(bytes: &[u8]) -> Result<RoutedDiagram, RouteError> {
             rank_score: r_u32(payload, o + 28),
         });
     }
+    if !crate::verify::placed_hierarchy_is_valid(&nodes) {
+        return Err(RouteError::InvalidGraph);
+    }
 
     let p_start = take(&mut pos, hdr.port_count as usize, SOR1_PORT_STRIDE)?;
     let mut ports = Vec::with_capacity(hdr.port_count as usize);

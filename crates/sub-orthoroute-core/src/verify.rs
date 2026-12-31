@@ -61,8 +61,71 @@ fn parent_index_vec(
         .collect()
 }
 
-fn is_parent_flags(parent_idx: &[Option<usize>]) -> Vec<bool> {
+/// O(N) check: unique IDs, no self-parent, no dangling parent, no cycles.
+pub(crate) fn placed_hierarchy_is_valid(nodes: &[crate::PlacedNode]) -> bool {
+    let n = nodes.len();
+    if n == 0 {
+        return true;
+    }
+    let mut id_to_idx: BTreeMap<u32, usize> = BTreeMap::new();
+    for (i, node) in nodes.iter().enumerate() {
+        if id_to_idx.insert(node.id, i).is_some() {
+            return false;
+        }
+    }
+    let mut parent_idx = vec![None; n];
+    for (i, node) in nodes.iter().enumerate() {
+        if node.parent_id == u32::MAX {
+            continue;
+        }
+        if node.parent_id == node.id {
+            return false;
+        }
+        let Some(&p) = id_to_idx.get(&node.parent_id) else {
+            return false;
+        };
+        parent_idx[i] = Some(p);
+    }
+    // 0 = unseen, 1 = on the current walk, 2 = finished.
+    let mut color = vec![0u8; n];
+    for start in 0..n {
+        if color[start] == 2 {
+            continue;
+        }
+        let mut cur = start;
+        loop {
+            if color[cur] == 1 {
+                return false;
+            }
+            if color[cur] == 2 {
+                break;
+            }
+            color[cur] = 1;
+            match parent_idx[cur] {
+                Some(p) => cur = p,
+                None => break,
+            }
+        }
+        cur = start;
+        loop {
+            if color[cur] == 2 {
+                break;
+            }
+            color[cur] = 2;
+            match parent_idx[cur] {
+                Some(p) => cur = p,
+                None => break,
+            }
+        }
+    }
+    true
+}
+
+fn is_parent_flags(parent_idx: &[Option<usize>], hierarchy_ok: bool) -> Vec<bool> {
     let mut is_parent = vec![false; parent_idx.len()];
+    if !hierarchy_ok {
+        return is_parent;
+    }
     for p in parent_idx.iter().flatten() {
         is_parent[*p] = true;
     }
@@ -85,8 +148,10 @@ fn is_ancestor_idx(parent_idx: &[Option<usize>], mut node: usize, ancestor: usiz
 }
 
 fn node_aabb_fits_i32(n: &crate::PlacedNode) -> bool {
-    let (_, _, x1, y1) = crate::node_box(n);
-    x1 <= i32::MAX as i64 && y1 <= i32::MAX as i64
+    let (x0, y0, x1, y1) = crate::node_box(n);
+    let lo = i32::MIN as i64;
+    let hi = i32::MAX as i64;
+    x0 >= lo && x0 <= hi && y0 >= lo && y0 <= hi && x1 >= lo && x1 <= hi && y1 >= lo && y1 <= hi
 }
 
 fn child_inside_parent(parent: &crate::PlacedNode, child: &crate::PlacedNode) -> bool {
@@ -108,10 +173,11 @@ fn count_node_overlaps_simd(diagram: &RoutedDiagram) -> usize {
     let mut xe = Vec::with_capacity(n);
     let mut ye = Vec::with_capacity(n);
     for node in &diagram.nodes {
-        xs.push(node.x);
-        ys.push(node.y);
-        xe.push(node.x.saturating_add(node.w as i32));
-        ye.push(node.y.saturating_add(node.h as i32));
+        let (x0, y0, x1, y1) = crate::node_box(node);
+        xs.push(x0 as i32);
+        ys.push(y0 as i32);
+        xe.push(x1 as i32);
+        ye.push(y1 as i32);
     }
     simd::count_aabb_overlaps(&xs, &ys, &xe, &ye)
 }
@@ -121,20 +187,24 @@ fn count_node_overlaps(diagram: &RoutedDiagram) -> usize {
     if n < 2 {
         return 0;
     }
+    let hierarchy_ok = placed_hierarchy_is_valid(&diagram.nodes);
     let hierarchical = diagram.nodes.iter().any(|node| node.parent_id != u32::MAX);
     let overflow = diagram.nodes.iter().any(|node| !node_aabb_fits_i32(node));
-    if !hierarchical && !overflow {
+    if hierarchy_ok && !hierarchical && !overflow {
         return count_node_overlaps_simd(diagram);
     }
     let id_to_idx = node_id_index(&diagram.nodes);
     let parent_idx = parent_index_vec(&diagram.nodes, &id_to_idx);
     let mut overlaps = 0usize;
+    if !hierarchy_ok {
+        overlaps += 1;
+    }
     for i in 0..n {
         for j in (i + 1)..n {
             let a = &diagram.nodes[i];
             let b = &diagram.nodes[j];
-            let a_in_b = is_ancestor_idx(&parent_idx, i, j);
-            let b_in_a = is_ancestor_idx(&parent_idx, j, i);
+            let a_in_b = hierarchy_ok && is_ancestor_idx(&parent_idx, i, j);
+            let b_in_a = hierarchy_ok && is_ancestor_idx(&parent_idx, j, i);
             if a_in_b || b_in_a {
                 let (parent, child) = if a_in_b { (b, a) } else { (a, b) };
                 if !child_inside_parent(parent, child) {
@@ -180,9 +250,10 @@ fn count_illegal_shared(diagram: &RoutedDiagram) -> usize {
 }
 
 fn count_wire_node_hits(diagram: &RoutedDiagram) -> usize {
+    let hierarchy_ok = placed_hierarchy_is_valid(&diagram.nodes);
     let id_to_idx = node_id_index(&diagram.nodes);
     let parent_idx = parent_index_vec(&diagram.nodes, &id_to_idx);
-    let is_parent = is_parent_flags(&parent_idx);
+    let is_parent = is_parent_flags(&parent_idx, hierarchy_ok);
     let mut hits = 0usize;
     for s in &diagram.segments {
         for (i, n) in diagram.nodes.iter().enumerate() {
@@ -248,7 +319,11 @@ pub fn verify_routed_diagram(diagram: &RoutedDiagram) -> CertificateReport {
 
 /// Verify all certificate invariants strictly from emitted geometry.
 pub fn verify_connectivity(graph: &PortGraph, diagram: &RoutedDiagram) -> CertificateReport {
-    let node_overlaps = count_node_overlaps(diagram);
+    let hierarchy_ok = placed_hierarchy_is_valid(&diagram.nodes);
+    let mut node_overlaps = count_node_overlaps(diagram);
+    if !hierarchy_ok && diagram.nodes.len() < 2 {
+        node_overlaps = node_overlaps.saturating_add(1);
+    }
     let illegal_shared = count_illegal_shared(diagram);
     let wire_node_hits = count_wire_node_hits(diagram);
 
@@ -389,7 +464,8 @@ pub fn verify_connectivity(graph: &PortGraph, diagram: &RoutedDiagram) -> Certif
         }
     }
 
-    let certified = missing_links == 0
+    let certified = hierarchy_ok
+        && missing_links == 0
         && unintended_shorts == 0
         && node_overlaps == 0
         && illegal_shared == 0

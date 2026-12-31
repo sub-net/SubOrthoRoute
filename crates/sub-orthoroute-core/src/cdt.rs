@@ -236,6 +236,30 @@ fn direct_manhattan_path(
     None
 }
 
+fn clamp_i64_i32(v: i64) -> i32 {
+    v.clamp(i32::MIN as i64, i32::MAX as i64) as i32
+}
+
+fn push_obstacle_corners(pts: &mut Vec<Pt2>, n: &PlacedNode) {
+    let (x0, y0, x1, y1) = crate::node_box(n);
+    pts.push(Pt2 {
+        x: (x0 - 1) as f64,
+        y: (y0 - 1) as f64,
+    });
+    pts.push(Pt2 {
+        x: (x1 + 1) as f64,
+        y: (y0 - 1) as f64,
+    });
+    pts.push(Pt2 {
+        x: (x0 - 1) as f64,
+        y: (y1 + 1) as f64,
+    });
+    pts.push(Pt2 {
+        x: (x1 + 1) as f64,
+        y: (y1 + 1) as f64,
+    });
+}
+
 /// Orthogonal A* on a Hanan grid that stays outside node interiors.
 pub fn route_ortho_avoid(
     start: (i32, i32),
@@ -249,14 +273,15 @@ pub fn route_ortho_avoid(
     ys.insert(start.1);
     ys.insert(goal.1);
     for n in nodes {
-        xs.insert(n.x.saturating_sub(1));
-        xs.insert(n.x);
-        xs.insert(n.x.saturating_add(n.w as i32));
-        xs.insert(n.x.saturating_add(n.w as i32).saturating_add(1));
-        ys.insert(n.y.saturating_sub(1));
-        ys.insert(n.y);
-        ys.insert(n.y.saturating_add(n.h as i32));
-        ys.insert(n.y.saturating_add(n.h as i32).saturating_add(1));
+        let (x0, y0, x1, y1) = crate::node_box(n);
+        xs.insert(clamp_i64_i32(x0 - 1));
+        xs.insert(clamp_i64_i32(x0));
+        xs.insert(clamp_i64_i32(x1));
+        xs.insert(clamp_i64_i32(x1 + 1));
+        ys.insert(clamp_i64_i32(y0 - 1));
+        ys.insert(clamp_i64_i32(y0));
+        ys.insert(clamp_i64_i32(y1));
+        ys.insert(clamp_i64_i32(y1 + 1));
     }
     let xv: Vec<i32> = xs.into_iter().collect();
     let yv: Vec<i32> = ys.into_iter().collect();
@@ -632,22 +657,7 @@ pub fn route_cdt_sleeve_nodes(
             y: goal.1 as f64,
         });
         for n in nodes {
-            pts.push(Pt2 {
-                x: (n.x - 1) as f64,
-                y: (n.y - 1) as f64,
-            });
-            pts.push(Pt2 {
-                x: (n.x + n.w as i32 + 1) as f64,
-                y: (n.y - 1) as f64,
-            });
-            pts.push(Pt2 {
-                x: (n.x - 1) as f64,
-                y: (n.y + n.h as i32 + 1) as f64,
-            });
-            pts.push(Pt2 {
-                x: (n.x + n.w as i32 + 1) as f64,
-                y: (n.y + n.h as i32 + 1) as f64,
-            });
+            push_obstacle_corners(&mut pts, n);
         }
         owned = CdtCache::build(&pts);
         &owned
@@ -692,10 +702,11 @@ fn bbox_detour(
     let mut min_y = start.1.min(goal.1);
     let mut max_y = start.1.max(goal.1);
     for n in nodes {
-        min_x = min_x.min(n.x.saturating_sub(2));
-        min_y = min_y.min(n.y.saturating_sub(2));
-        max_x = max_x.max(n.x.saturating_add(n.w as i32).saturating_add(2));
-        max_y = max_y.max(n.y.saturating_add(n.h as i32).saturating_add(2));
+        let (x0, y0, x1, y1) = crate::node_box(n);
+        min_x = min_x.min(clamp_i64_i32(x0 - 2));
+        min_y = min_y.min(clamp_i64_i32(y0 - 2));
+        max_x = max_x.max(clamp_i64_i32(x1 + 2));
+        max_y = max_y.max(clamp_i64_i32(y1 + 2));
     }
     let candidates = [
         vec![start, (start.0, min_y), (goal.0, min_y), goal],

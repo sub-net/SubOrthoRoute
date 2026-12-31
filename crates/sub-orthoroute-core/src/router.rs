@@ -157,6 +157,118 @@ struct RouteBuf<'a> {
     max_x: &'a mut i32,
     max_y: &'a mut i32,
     crossing_count: &'a mut u32,
+    keepouts: &'a [(i32, i32, u32)],
+}
+
+fn point_on_ortho_segment(px: i32, py: i32, x0: i32, y0: i32, x1: i32, y1: i32) -> bool {
+    if y0 == y1 {
+        py == y0 && px >= x0.min(x1) && px <= x0.max(x1)
+    } else if x0 == x1 {
+        px == x0 && py >= y0.min(y1) && py <= y0.max(y1)
+    } else {
+        false
+    }
+}
+
+fn segment_hits_foreign_keepout(
+    keepouts: &[(i32, i32, u32)],
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    net_id: u32,
+) -> bool {
+    keepouts
+        .iter()
+        .any(|&(px, py, owner)| owner != net_id && point_on_ortho_segment(px, py, x0, y0, x1, y1))
+}
+
+fn path_hits_foreign_keepout(buf: &RouteBuf<'_>, pts: &[(i32, i32)], net_id: u32) -> bool {
+    pts.windows(2)
+        .any(|w| segment_hits_foreign_keepout(buf.keepouts, w[0].0, w[0].1, w[1].0, w[1].1, net_id))
+}
+
+fn planned_paths_block_ports(
+    planned: &[Vec<(i32, i32)>],
+    ports: &[PlacedPort],
+    spine: &[(i32, i32)],
+) -> bool {
+    for (i, path) in planned.iter().enumerate() {
+        for (j, other) in ports.iter().enumerate() {
+            if i == j {
+                continue;
+            }
+            let esc = escape_point(other);
+            for w in path.windows(2) {
+                if point_on_ortho_segment(other.x, other.y, w[0].0, w[0].1, w[1].0, w[1].1)
+                    || point_on_ortho_segment(esc.0, esc.1, w[0].0, w[0].1, w[1].0, w[1].1)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    if spine.len() >= 2 {
+        for other in ports {
+            let esc = escape_point(other);
+            if point_on_ortho_segment(
+                other.x, other.y, spine[0].0, spine[0].1, spine[1].0, spine[1].1,
+            ) || point_on_ortho_segment(
+                esc.0, esc.1, spine[0].0, spine[0].1, spine[1].0, spine[1].1,
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn outward_coords(origin: i32, lo: i32, hi: i32) -> Vec<i32> {
+    let mut out = Vec::new();
+    if lo > hi {
+        return out;
+    }
+    let mut delta = 1i32;
+    loop {
+        let left = origin.checked_sub(delta);
+        let right = origin.checked_add(delta);
+        if let Some(x) = left {
+            if x >= lo && x <= hi {
+                out.push(x);
+            }
+        }
+        if let Some(x) = right {
+            if x >= lo && x <= hi {
+                out.push(x);
+            }
+        }
+        let left_done = left.map(|x| x < lo).unwrap_or(true);
+        let right_done = right.map(|x| x > hi).unwrap_or(true);
+        if (left_done && right_done) || delta == i32::MAX {
+            break;
+        }
+        delta += 1;
+    }
+    out
+}
+
+fn port_keepouts(ports: &[PlacedPort], nets: &[crate::NetSpec]) -> Vec<(i32, i32, u32)> {
+    let mut owner: BTreeMap<u32, u32> = BTreeMap::new();
+    for net in nets {
+        for &pid in &net.port_ids {
+            owner.insert(pid, net.id);
+        }
+    }
+    let mut keepouts = Vec::with_capacity(ports.len().saturating_mul(2));
+    for p in ports {
+        let net_id = owner.get(&p.id).copied().unwrap_or(u32::MAX);
+        keepouts.push((p.x, p.y, net_id));
+        let esc = escape_point(p);
+        if esc != (p.x, p.y) {
+            keepouts.push((esc.0, esc.1, net_id));
+        }
+    }
+    keepouts
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -411,6 +523,9 @@ fn path_legal(buf: &RouteBuf<'_>, nodes: &[PlacedNode], pts: &[(i32, i32)], net_
         if segment_on_node_boundary(nodes, x0, y0, x1, y1) {
             return false;
         }
+        if segment_hits_foreign_keepout(buf.keepouts, x0, y0, x1, y1, net_id) {
+            return false;
+        }
         if y0 == y1 {
             if row_hits_node(nodes, y0, x0, x1)
                 || !free_h(buf.used_h, y0, 0, x0, x1, net_id)
@@ -463,7 +578,8 @@ fn stub_legal(buf: &RouteBuf<'_>, nodes: &[PlacedNode], p: &PlacedPort, net_id: 
     let stub = [start, esc];
     !(row_hits_node(nodes, p.y, p.x, esc.0)
         || column_hits_node(nodes, p.x, p.y, esc.1)
-        || !path_legal_occupy_only(buf, &stub, net_id))
+        || !path_legal_occupy_only(buf, &stub, net_id)
+        || path_hits_foreign_keepout(buf, &stub, net_id))
 }
 
 fn connect_to_vspine(
@@ -479,7 +595,7 @@ fn connect_to_vspine(
     if path_legal(buf, nodes, &direct, net_id) {
         return Some(direct);
     }
-    for gy in y_lo..=y_hi {
+    for gy in outward_coords(esc.1, y_lo, y_hi) {
         let detour = vec![esc, (esc.0, gy), (spine_x, gy)];
         if path_legal(buf, nodes, &detour, net_id) {
             return Some(detour);
@@ -501,7 +617,7 @@ fn connect_to_hspine(
     if path_legal(buf, nodes, &direct, net_id) {
         return Some(direct);
     }
-    for gx in x_lo..=x_hi {
+    for gx in outward_coords(esc.0, x_lo, x_hi) {
         let detour = vec![esc, (gx, esc.1), (gx, spine_y)];
         if path_legal(buf, nodes, &detour, net_id) {
             return Some(detour);
@@ -548,6 +664,14 @@ fn try_vertical_spine(
     let y1 = *ys.iter().max().unwrap();
     let spine = [(spine_x, y0), (spine_x, y1)];
     if y0 != y1 && !path_legal(buf, nodes, &spine, net_id) {
+        return false;
+    }
+    if planned
+        .iter()
+        .any(|path| path_hits_foreign_keepout(buf, path, net_id))
+        || (y0 != y1 && path_hits_foreign_keepout(buf, &spine, net_id))
+        || planned_paths_block_ports(&planned, ports, &spine)
+    {
         return false;
     }
     for path in &planned {
@@ -602,6 +726,14 @@ fn try_horizontal_spine(
     let x1 = *xs.iter().max().unwrap();
     let spine = [(x0, spine_y), (x1, spine_y)];
     if x0 != x1 && !path_legal(buf, nodes, &spine, net_id) {
+        return false;
+    }
+    if planned
+        .iter()
+        .any(|path| path_hits_foreign_keepout(buf, path, net_id))
+        || (x0 != x1 && path_hits_foreign_keepout(buf, &spine, net_id))
+        || planned_paths_block_ports(&planned, ports, &spine)
+    {
         return false;
     }
     for path in &planned {
@@ -756,6 +888,7 @@ pub fn layout_and_route(
     let layers = opts.layer_count as usize;
     let mut used_v: IntervalMap = BTreeMap::new();
     let mut used_h: IntervalMap = BTreeMap::new();
+    let keepouts = port_keepouts(&ports, &graph.nets);
 
     let mut net_indices: Vec<usize> = (0..graph.nets.len()).collect();
     net_indices.sort_by_key(|&i| graph.nets[i].id);
@@ -769,21 +902,22 @@ pub fn layout_and_route(
             });
         }
         for n in &obstacles {
+            let (x0, y0, x1, y1) = crate::node_box(n);
             pts.push(Pt2 {
-                x: (n.x - 1) as f64,
-                y: (n.y - 1) as f64,
+                x: (x0 - 1) as f64,
+                y: (y0 - 1) as f64,
             });
             pts.push(Pt2 {
-                x: (n.x + n.w as i32 + 1) as f64,
-                y: (n.y - 1) as f64,
+                x: (x1 + 1) as f64,
+                y: (y0 - 1) as f64,
             });
             pts.push(Pt2 {
-                x: (n.x - 1) as f64,
-                y: (n.y + n.h as i32 + 1) as f64,
+                x: (x0 - 1) as f64,
+                y: (y1 + 1) as f64,
             });
             pts.push(Pt2 {
-                x: (n.x + n.w as i32 + 1) as f64,
-                y: (n.y + n.h as i32 + 1) as f64,
+                x: (x1 + 1) as f64,
+                y: (y1 + 1) as f64,
             });
         }
         Some(CdtCache::build(&pts))
@@ -822,6 +956,7 @@ pub fn layout_and_route(
                 max_x: &mut max_x,
                 max_y: &mut max_y,
                 crossing_count: &mut crossing_count,
+                keepouts: &keepouts,
             };
 
             if layers == 1 {

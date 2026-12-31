@@ -725,8 +725,12 @@ fn same_side_parallel_graph(side: Side) -> PortGraph {
     }
 }
 
-fn assert_single_layer_side(side: Side) {
-    let g = same_side_parallel_graph(side);
+fn assert_single_layer_side(side: Side, swap_nets: bool) {
+    let mut g = same_side_parallel_graph(side);
+    if swap_nets {
+        g.nets[0].port_ids = vec![2, 4];
+        g.nets[1].port_ids = vec![1, 3];
+    }
     let d = layout_and_route(
         &g,
         &RouteOptions {
@@ -735,25 +739,37 @@ fn assert_single_layer_side(side: Side) {
             ..RouteOptions::default()
         },
     )
-    .unwrap_or_else(|e| panic!("{side:?} routing failed: {e:?}"));
+    .unwrap_or_else(|e| panic!("{side:?} swap={swap_nets} routing failed: {e:?}"));
     let cert = verify_connectivity(&g, &d);
-    assert_eq!(cert.unintended_shorts, 0, "{side:?} {cert:?}");
-    assert!(cert.certified, "{side:?} {cert:?}");
+    assert_eq!(
+        cert.unintended_shorts, 0,
+        "{side:?} swap={swap_nets} {cert:?}"
+    );
+    assert!(cert.certified, "{side:?} swap={swap_nets} {cert:?}");
+}
+
+#[test]
+fn parallel_east_port_nets_both_orders_certify() {
+    assert_single_layer_side(Side::East, false);
+    assert_single_layer_side(Side::East, true);
 }
 
 #[test]
 fn parallel_west_port_nets_do_not_short() {
-    assert_single_layer_side(Side::West);
+    assert_single_layer_side(Side::West, false);
+    assert_single_layer_side(Side::West, true);
 }
 
 #[test]
 fn parallel_north_port_nets_do_not_short() {
-    assert_single_layer_side(Side::North);
+    assert_single_layer_side(Side::North, false);
+    assert_single_layer_side(Side::North, true);
 }
 
 #[test]
 fn parallel_south_port_nets_do_not_short() {
-    assert_single_layer_side(Side::South);
+    assert_single_layer_side(Side::South, false);
+    assert_single_layer_side(Side::South, true);
 }
 
 fn sealed_width_one_wall() -> [sub_orthoroute_core::PlacedNode; 5] {
@@ -1111,4 +1127,169 @@ fn port_resize_keeps_child_inside_parent_without_interior_crossings() {
         assert_eq!(cert.unintended_shorts, 0, "{mode:?} {cert:?}");
         assert!(cert.certified, "{mode:?} {cert:?}");
     }
+}
+
+fn tamper_never_certifies(bytes: &mut [u8], graph: &PortGraph) {
+    recrc(bytes);
+    match decode_sor1(bytes) {
+        Err(_) => {}
+        Ok(decoded) => {
+            let recon = verify_routed_diagram(&decoded);
+            assert!(!recon.certified, "{recon:?}");
+            let cert = verify_connectivity(graph, &decoded);
+            assert!(!cert.certified, "{cert:?}");
+        }
+    }
+}
+
+#[test]
+fn self_parent_does_not_hide_wire_hit() {
+    let g = synth_graph(2);
+    let mut d = layout_and_route(&g, &RouteOptions::default()).unwrap();
+    let n = d.nodes[0];
+    d.segments.push(sub_orthoroute_core::WireSegment {
+        x0: n.x + 1,
+        y0: n.y + 1,
+        x1: n.x + 1,
+        y1: n.y + (n.h as i32) - 1,
+        net_id: 0,
+        layer: 0,
+        flags: 0,
+    });
+    let before = verify_connectivity(&g, &d);
+    assert!(before.wire_node_hits > 0, "{before:?}");
+    assert!(!before.certified);
+
+    d.nodes[0].parent_id = d.nodes[0].id;
+    let after = verify_connectivity(&g, &d);
+    assert!(after.wire_node_hits > 0, "{after:?}");
+    assert!(!after.certified, "{after:?}");
+    let recon = verify_routed_diagram(&d);
+    assert!(!recon.certified, "{recon:?}");
+
+    let clean = layout_and_route(&g, &RouteOptions::default()).unwrap();
+    let mut bytes = encode_sor1(&clean).unwrap();
+    let idx = clean
+        .nodes
+        .iter()
+        .position(|n| n.id == clean.nodes[0].id)
+        .unwrap();
+    let parent_off = 64 + idx * 32 + 4;
+    bytes[parent_off..parent_off + 4].copy_from_slice(&clean.nodes[idx].id.to_le_bytes());
+    tamper_never_certifies(&mut bytes, &g);
+    match decode_sor1(&bytes) {
+        Err(RouteError::InvalidGraph) => {}
+        Err(e) => panic!("unexpected decode error {e:?}"),
+        Ok(decoded) => {
+            assert!(!verify_routed_diagram(&decoded).certified);
+            assert!(!verify_connectivity(&g, &decoded).certified);
+        }
+    }
+}
+
+#[test]
+fn mutual_parent_coincident_nodes_fail_certificate() {
+    let g = PortGraph {
+        nodes: vec![
+            NodeSpec {
+                id: 0,
+                parent_id: 1,
+                width: 8,
+                height: 6,
+                kind: 0,
+                depth_priority: 1,
+            },
+            NodeSpec {
+                id: 1,
+                parent_id: 0,
+                width: 8,
+                height: 6,
+                kind: 0,
+                depth_priority: 1,
+            },
+        ],
+        ports: Vec::new(),
+        nets: Vec::new(),
+    };
+    assert_eq!(
+        layout_and_route(&g, &RouteOptions::default()).unwrap_err(),
+        RouteError::InvalidGraph
+    );
+
+    let mut d = layout_and_route(&synth_graph(2), &RouteOptions::default()).unwrap();
+    d.nodes[0].x = 4;
+    d.nodes[0].y = 4;
+    d.nodes[0].w = 8;
+    d.nodes[0].h = 6;
+    d.nodes[0].parent_id = d.nodes[1].id;
+    d.nodes[1].x = 4;
+    d.nodes[1].y = 4;
+    d.nodes[1].w = 8;
+    d.nodes[1].h = 6;
+    d.nodes[1].parent_id = d.nodes[0].id;
+    let cert = verify_connectivity(&g, &d);
+    assert!(cert.node_overlaps >= 1, "{cert:?}");
+    assert!(!cert.certified, "{cert:?}");
+    let recon = verify_routed_diagram(&d);
+    assert!(!recon.certified, "{recon:?}");
+
+    let mut bytes = encode_sor1(&d).unwrap();
+    tamper_never_certifies(&mut bytes, &g);
+}
+
+#[test]
+fn layout_rejects_self_parent_and_dangling_parent() {
+    let mut g = synth_graph(2);
+    g.nodes[0].parent_id = g.nodes[0].id;
+    assert_eq!(
+        layout_and_route(&g, &RouteOptions::default()).unwrap_err(),
+        RouteError::InvalidGraph
+    );
+    g.nodes[0].parent_id = 99;
+    assert_eq!(
+        layout_and_route(&g, &RouteOptions::default()).unwrap_err(),
+        RouteError::InvalidGraph
+    );
+}
+
+#[test]
+fn overflowing_flat_aabb_overlap_fails_certificate() {
+    let g = synth_graph(2);
+    let mut d = layout_and_route(&g, &RouteOptions::default()).unwrap();
+    d.nodes[0].x = -1;
+    d.nodes[0].y = 0;
+    d.nodes[0].w = 2_147_483_648;
+    d.nodes[0].h = 4;
+    d.nodes[0].parent_id = u32::MAX;
+    d.nodes[1].x = 0;
+    d.nodes[1].y = 0;
+    d.nodes[1].w = 4;
+    d.nodes[1].h = 4;
+    d.nodes[1].parent_id = u32::MAX;
+    let cert = verify_connectivity(&g, &d);
+    assert!(cert.node_overlaps >= 1, "{cert:?}");
+    assert!(!cert.certified, "{cert:?}");
+}
+
+#[test]
+fn cdt_obstacle_ending_at_i32_max_does_not_panic() {
+    let nodes = [sub_orthoroute_core::PlacedNode {
+        id: 0,
+        parent_id: u32::MAX,
+        x: i32::MAX - 10,
+        y: 0,
+        w: 10,
+        h: 8,
+        kind: 0,
+        rank_score: 0,
+    }];
+    let result = std::panic::catch_unwind(|| {
+        sub_orthoroute_core::cdt::route_cdt_sleeve_nodes(
+            (i32::MAX - 20, 4),
+            (i32::MAX, 4),
+            &nodes,
+            None,
+        )
+    });
+    assert!(result.is_ok(), "uncached CDT panicked at i32::MAX");
 }
