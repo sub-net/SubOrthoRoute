@@ -13,6 +13,22 @@ fn u32_to_i32(v: u32) -> Result<i32, RouteError> {
     i32::try_from(v).map_err(|_| RouteError::InvalidGraph)
 }
 
+fn i64_to_i32(v: i64) -> Result<i32, RouteError> {
+    i32::try_from(v).map_err(|_| RouteError::InvalidGraph)
+}
+
+fn i64_to_u32(v: i64) -> Result<u32, RouteError> {
+    u32::try_from(v).map_err(|_| RouteError::InvalidGraph)
+}
+
+fn add_i64(a: i64, b: i64) -> Result<i64, RouteError> {
+    a.checked_add(b).ok_or(RouteError::InvalidGraph)
+}
+
+fn sub_i64(a: i64, b: i64) -> Result<i64, RouteError> {
+    a.checked_sub(b).ok_or(RouteError::InvalidGraph)
+}
+
 /// Validate input graph integrity (no duplicates, positive sizes, known port/node refs).
 pub fn validate_graph(graph: &PortGraph) -> Result<(), RouteError> {
     let mut node_ids = BTreeSet::new();
@@ -150,7 +166,7 @@ fn nest_children(
     node_map: &BTreeMap<u32, usize>,
     coords: &mut BTreeMap<u32, (i32, i32)>,
     sizes: &mut BTreeMap<u32, (u32, u32)>,
-) {
+) -> Result<(), RouteError> {
     let mut children: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
     for n in &graph.nodes {
         if n.parent_id != u32::MAX {
@@ -172,6 +188,7 @@ fn nest_children(
         core::cmp::Reverse(depth)
     });
 
+    let pad = 2i64;
     for id in order {
         let Some(kids) = children.get(&id) else {
             continue;
@@ -180,30 +197,34 @@ fn nest_children(
             continue;
         }
         let (px, py) = coords[&id];
-        let pad = 2i32;
-        let mut min_x = i32::MAX;
-        let mut min_y = i32::MAX;
-        let mut max_x = i32::MIN;
-        let mut max_y = i32::MIN;
+        let mut min_x = i64::from(i32::MAX);
+        let mut min_y = i64::from(i32::MAX);
+        let mut max_x = i64::from(i32::MIN);
+        let mut max_y = i64::from(i32::MIN);
         for &kid in kids {
             let (kx, ky) = coords[&kid];
             let (kw, kh) = sizes[&kid];
+            let kx = i64::from(kx);
+            let ky = i64::from(ky);
             min_x = min_x.min(kx);
             min_y = min_y.min(ky);
-            max_x = max_x.max(kx.saturating_add(kw as i32));
-            max_y = max_y.max(ky.saturating_add(kh as i32));
+            max_x = max_x.max(add_i64(kx, i64::from(kw))?);
+            max_y = max_y.max(add_i64(ky, i64::from(kh))?);
         }
-        let dx = (px + pad) - min_x;
-        let dy = (py + pad) - min_y;
+        let dx = sub_i64(add_i64(i64::from(px), pad)?, min_x)?;
+        let dy = sub_i64(add_i64(i64::from(py), pad)?, min_y)?;
         for &kid in kids {
             let (kx, ky) = coords[&kid];
-            coords.insert(kid, (kx.saturating_add(dx), ky.saturating_add(dy)));
+            let nx = i64_to_i32(add_i64(i64::from(kx), dx)?)?;
+            let ny = i64_to_i32(add_i64(i64::from(ky), dy)?)?;
+            coords.insert(kid, (nx, ny));
         }
-        let need_w = (max_x - min_x + pad * 2).max(1) as u32;
-        let need_h = (max_y - min_y + pad * 2).max(1) as u32;
+        let need_w = i64_to_u32(add_i64(sub_i64(max_x, min_x)?, pad * 2)?.max(1))?;
+        let need_h = i64_to_u32(add_i64(sub_i64(max_y, min_y)?, pad * 2)?.max(1))?;
         let (ow, oh) = sizes[&id];
         sizes.insert(id, (ow.max(need_w), oh.max(need_h)));
     }
+    Ok(())
 }
 
 fn parent_map(graph: &PortGraph) -> BTreeMap<u32, u32> {
@@ -235,28 +256,33 @@ fn collect_descendants(parents: &BTreeMap<u32, u32>, root: u32) -> Vec<u32> {
     out
 }
 
+fn shift_coord(v: i32, d: i64) -> Result<i32, RouteError> {
+    i64_to_i32(add_i64(i64::from(v), d)?)
+}
+
 fn shift_tree(
     coords: &mut BTreeMap<u32, (i32, i32)>,
     parents: &BTreeMap<u32, u32>,
     root: u32,
-    dx: i32,
-    dy: i32,
-) {
+    dx: i64,
+    dy: i64,
+) -> Result<(), RouteError> {
     if let Some(&(x, y)) = coords.get(&root) {
-        coords.insert(root, (x.saturating_add(dx), y.saturating_add(dy)));
+        coords.insert(root, (shift_coord(x, dx)?, shift_coord(y, dy)?));
     }
     for id in collect_descendants(parents, root) {
         if let Some(&(x, y)) = coords.get(&id) {
-            coords.insert(id, (x.saturating_add(dx), y.saturating_add(dy)));
+            coords.insert(id, (shift_coord(x, dx)?, shift_coord(y, dy)?));
         }
     }
+    Ok(())
 }
 
 fn contain_children(
     graph: &PortGraph,
     coords: &mut BTreeMap<u32, (i32, i32)>,
     sizes: &mut BTreeMap<u32, (u32, u32)>,
-) {
+) -> Result<(), RouteError> {
     let parents = parent_map(graph);
     let mut children: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
     for n in &graph.nodes {
@@ -274,7 +300,7 @@ fn contain_children(
         }
         core::cmp::Reverse(depth)
     });
-    let pad = 2i32;
+    let pad = 2i64;
     for id in order {
         let Some(kids) = children.get(&id) else {
             continue;
@@ -283,39 +309,46 @@ fn contain_children(
             continue;
         }
         let (px, py) = coords[&id];
-        let mut min_x = i32::MAX;
-        let mut min_y = i32::MAX;
-        let mut max_x = i32::MIN;
-        let mut max_y = i32::MIN;
+        let px = i64::from(px);
+        let py = i64::from(py);
+        let mut min_x = i64::from(i32::MAX);
+        let mut min_y = i64::from(i32::MAX);
+        let mut max_x = i64::from(i32::MIN);
+        let mut max_y = i64::from(i32::MIN);
         for &kid in kids {
             let (kx, ky) = coords[&kid];
             let (kw, kh) = sizes[&kid];
+            let kx = i64::from(kx);
+            let ky = i64::from(ky);
             min_x = min_x.min(kx);
             min_y = min_y.min(ky);
-            max_x = max_x.max(kx.saturating_add(kw as i32));
-            max_y = max_y.max(ky.saturating_add(kh as i32));
+            max_x = max_x.max(add_i64(kx, i64::from(kw))?);
+            max_y = max_y.max(add_i64(ky, i64::from(kh))?);
         }
-        if min_x < px + pad || min_y < py + pad {
-            let dx = (px + pad) - min_x.min(px + pad);
-            let dy = (py + pad) - min_y.min(py + pad);
+        let px_pad = add_i64(px, pad)?;
+        let py_pad = add_i64(py, pad)?;
+        if min_x < px_pad || min_y < py_pad {
+            let dx = sub_i64(px_pad, min_x.min(px_pad))?;
+            let dy = sub_i64(py_pad, min_y.min(py_pad))?;
             for &kid in kids {
-                shift_tree(coords, &parents, kid, dx, dy);
+                shift_tree(coords, &parents, kid, dx, dy)?;
             }
-            max_x = max_x.saturating_add(dx);
-            max_y = max_y.saturating_add(dy);
+            max_x = add_i64(max_x, dx)?;
+            max_y = add_i64(max_y, dy)?;
         }
-        let need_w = (max_x - px + pad).max(1) as u32;
-        let need_h = (max_y - py + pad).max(1) as u32;
+        let need_w = i64_to_u32(add_i64(sub_i64(max_x, px)?, pad)?.max(1))?;
+        let need_h = i64_to_u32(add_i64(sub_i64(max_y, py)?, pad)?.max(1))?;
         let (ow, oh) = sizes[&id];
         sizes.insert(id, (ow.max(need_w), oh.max(need_h)));
     }
+    Ok(())
 }
 
 fn separate_overlaps(
     graph: &PortGraph,
     coords: &mut BTreeMap<u32, (i32, i32)>,
     sizes: &BTreeMap<u32, (u32, u32)>,
-) {
+) -> Result<(), RouteError> {
     let parents = parent_map(graph);
     let mut ids: Vec<u32> = coords.keys().copied().collect();
     ids.sort_unstable();
@@ -332,14 +365,18 @@ fn separate_overlaps(
                 let (bx, by) = coords[&b];
                 let (aw, ah) = sizes[&a];
                 let (bw, bh) = sizes[&b];
-                let ax1 = ax.saturating_add(aw as i32);
-                let ay1 = ay.saturating_add(ah as i32);
-                let bx1 = bx.saturating_add(bw as i32);
-                let by1 = by.saturating_add(bh as i32);
+                let ax = i64::from(ax);
+                let ay = i64::from(ay);
+                let bx = i64::from(bx);
+                let by = i64::from(by);
+                let ax1 = add_i64(ax, i64::from(aw))?;
+                let ay1 = add_i64(ay, i64::from(ah))?;
+                let bx1 = add_i64(bx, i64::from(bw))?;
+                let by1 = add_i64(by, i64::from(bh))?;
                 if ax < bx1 && ax1 > bx && ay < by1 && ay1 > by {
-                    let nx = ax1.saturating_add(2);
-                    let dx = nx.saturating_sub(bx);
-                    shift_tree(coords, &parents, b, dx, 0);
+                    let nx = add_i64(ax1, 2)?;
+                    let dx = sub_i64(nx, bx)?;
+                    shift_tree(coords, &parents, b, dx, 0)?;
                     moved = true;
                 }
             }
@@ -348,6 +385,26 @@ fn separate_overlaps(
             break;
         }
     }
+    Ok(())
+}
+
+fn validate_placed_extents(
+    coords: &BTreeMap<u32, (i32, i32)>,
+    sizes: &BTreeMap<u32, (u32, u32)>,
+    gap_x: i32,
+    gap_y: i32,
+) -> Result<(), RouteError> {
+    for (&id, &(x, y)) in coords {
+        let (w, h) = sizes[&id];
+        if w > i32::MAX as u32 || h > i32::MAX as u32 {
+            return Err(RouteError::InvalidGraph);
+        }
+        let x1 = x.checked_add(w as i32).ok_or(RouteError::InvalidGraph)?;
+        let y1 = y.checked_add(h as i32).ok_or(RouteError::InvalidGraph)?;
+        x1.checked_add(gap_x).ok_or(RouteError::InvalidGraph)?;
+        y1.checked_add(gap_y).ok_or(RouteError::InvalidGraph)?;
+    }
+    Ok(())
 }
 
 /// Run Stages 1 and 2, returning non-overlapping nodes, placed ports (with contiguous
@@ -559,18 +616,27 @@ pub fn compute_layout(graph: &PortGraph, opts: &RouteOptions) -> Result<LayoutRe
     }
 
     resize_nodes_for_ports(graph, &mut sizes);
-    nest_children(graph, &node_map, &mut node_coords, &mut sizes);
-    separate_overlaps(graph, &mut node_coords, &sizes);
-    contain_children(graph, &mut node_coords, &mut sizes);
-    separate_overlaps(graph, &mut node_coords, &sizes);
-    contain_children(graph, &mut node_coords, &mut sizes);
+    nest_children(graph, &node_map, &mut node_coords, &mut sizes)?;
+    separate_overlaps(graph, &mut node_coords, &sizes)?;
+    contain_children(graph, &mut node_coords, &mut sizes)?;
+    separate_overlaps(graph, &mut node_coords, &sizes)?;
+    contain_children(graph, &mut node_coords, &mut sizes)?;
+    validate_placed_extents(&node_coords, &sizes, gap_x, gap_y)?;
 
     let mut bounds_w = gap_x;
     let mut bounds_h = gap_y;
     for (&id, &(x, y)) in &node_coords {
         let (w, h) = sizes[&id];
-        bounds_w = bounds_w.max(x.saturating_add(w as i32).saturating_add(gap_x));
-        bounds_h = bounds_h.max(y.saturating_add(h as i32).saturating_add(gap_y));
+        let x1 = x
+            .checked_add(w as i32)
+            .and_then(|v| v.checked_add(gap_x))
+            .ok_or(RouteError::InvalidGraph)?;
+        let y1 = y
+            .checked_add(h as i32)
+            .and_then(|v| v.checked_add(gap_y))
+            .ok_or(RouteError::InvalidGraph)?;
+        bounds_w = bounds_w.max(x1);
+        bounds_h = bounds_h.max(y1);
     }
     let _ = max_w;
 
@@ -667,11 +733,20 @@ pub fn compute_layout(graph: &PortGraph, opts: &RouteOptions) -> Result<LayoutRe
                     break;
                 }
             }
+            let step = i32::try_from(step_off).map_err(|_| RouteError::InvalidGraph)?;
+            let nw_i = i32::try_from(nw).map_err(|_| RouteError::InvalidGraph)?;
+            let nh_i = i32::try_from(nh).map_err(|_| RouteError::InvalidGraph)?;
             let (px, py) = match side {
-                Side::North => (nx + step_off as i32, ny),
-                Side::South => (nx + step_off as i32, ny + nh as i32),
-                Side::West => (nx, ny + step_off as i32),
-                Side::East => (nx + nw as i32, ny + step_off as i32),
+                Side::North => (nx.checked_add(step).ok_or(RouteError::InvalidGraph)?, ny),
+                Side::South => (
+                    nx.checked_add(step).ok_or(RouteError::InvalidGraph)?,
+                    ny.checked_add(nh_i).ok_or(RouteError::InvalidGraph)?,
+                ),
+                Side::West => (nx, ny.checked_add(step).ok_or(RouteError::InvalidGraph)?),
+                Side::East => (
+                    nx.checked_add(nw_i).ok_or(RouteError::InvalidGraph)?,
+                    ny.checked_add(step).ok_or(RouteError::InvalidGraph)?,
+                ),
             };
             placed_ports.push(PlacedPort {
                 id: p.id,

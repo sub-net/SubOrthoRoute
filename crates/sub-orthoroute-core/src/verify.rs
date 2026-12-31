@@ -613,8 +613,7 @@ pub fn verify_connectivity(graph: &PortGraph, diagram: &RoutedDiagram) -> Certif
     let (sizes_ok, bad_sizes) = node_sizes_agree(graph, diagram);
     let hierarchy_ok = graph_hierarchy_is_valid(&graph.nodes)
         && placed_hierarchy_is_valid(&diagram.nodes)
-        && graph_diagram_parents_agree(graph, diagram)
-        && sizes_ok;
+        && graph_diagram_parents_agree(graph, diagram);
     let (ports_ok, bad_ports) = ports_and_nets_agree(graph, diagram);
     let (mut nets_ok, mut bad_nets) = nets_agree(graph, diagram);
     if routed_geometry_error(
@@ -778,6 +777,7 @@ pub fn verify_connectivity(graph: &PortGraph, diagram: &RoutedDiagram) -> Certif
     }
 
     let certified = hierarchy_ok
+        && sizes_ok
         && ports_ok
         && nets_ok
         && missing_links == 0

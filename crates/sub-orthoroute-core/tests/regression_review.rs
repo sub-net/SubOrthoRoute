@@ -2641,3 +2641,148 @@ fn three_port_missing_links_ignore_port_order() {
         assert_one_missing_link(&verify_routed_diagram(&decoded));
     }
 }
+
+fn nested_overflow_graph(side: Side) -> PortGraph {
+    let (width, height) = match side {
+        Side::East | Side::West => (2_147_483_635, 6),
+        Side::North | Side::South => (8, 2_147_483_635),
+    };
+    PortGraph {
+        nodes: vec![
+            NodeSpec {
+                id: 0,
+                parent_id: u32::MAX,
+                width: 8,
+                height: 6,
+                kind: 0,
+                depth_priority: 1,
+            },
+            NodeSpec {
+                id: 1,
+                parent_id: u32::MAX,
+                width: 8,
+                height: 6,
+                kind: 0,
+                depth_priority: 1,
+            },
+            NodeSpec {
+                id: 2,
+                parent_id: 1,
+                width,
+                height,
+                kind: 0,
+                depth_priority: 1,
+            },
+        ],
+        ports: vec![PortSpec {
+            id: 1,
+            node_id: 2,
+            side,
+            offset: 1,
+            group_id: 1,
+            fixed_order: true,
+        }],
+        nets: Vec::new(),
+    }
+}
+
+#[test]
+fn nested_child_extent_overflow_returns_invalid_graph() {
+    for side in [Side::East, Side::South, Side::North, Side::West] {
+        let g = nested_overflow_graph(side);
+        let result = std::panic::catch_unwind(|| layout_and_route(&g, &RouteOptions::default()));
+        let routed = result.unwrap_or_else(|_| panic!("{side:?} nested overflow panicked"));
+        assert_eq!(
+            routed.unwrap_err(),
+            RouteError::InvalidGraph,
+            "{side:?} nested overflow"
+        );
+    }
+}
+
+fn hierarchical_isolated_graph() -> PortGraph {
+    PortGraph {
+        nodes: vec![
+            NodeSpec {
+                id: 0,
+                parent_id: u32::MAX,
+                width: 20,
+                height: 16,
+                kind: 0,
+                depth_priority: 1,
+            },
+            NodeSpec {
+                id: 1,
+                parent_id: 0,
+                width: 6,
+                height: 4,
+                kind: 0,
+                depth_priority: 1,
+            },
+            NodeSpec {
+                id: 2,
+                parent_id: u32::MAX,
+                width: 8,
+                height: 6,
+                kind: 0,
+                depth_priority: 1,
+            },
+            NodeSpec {
+                id: 3,
+                parent_id: u32::MAX,
+                width: 8,
+                height: 6,
+                kind: 0,
+                depth_priority: 1,
+            },
+        ],
+        ports: vec![
+            PortSpec {
+                id: 20,
+                node_id: 1,
+                side: Side::East,
+                offset: 1,
+                group_id: 2,
+                fixed_order: true,
+            },
+            PortSpec {
+                id: 21,
+                node_id: 2,
+                side: Side::West,
+                offset: 1,
+                group_id: 2,
+                fixed_order: true,
+            },
+        ],
+        nets: vec![NetSpec {
+            id: 20,
+            port_ids: vec![20, 21],
+            kind: 0,
+            preferred_layer: 0,
+        }],
+    }
+}
+
+fn assert_shrunk_isolated_keeps_hierarchy(cert: &sub_orthoroute_core::CertificateReport) {
+    assert_eq!(cert.wire_node_hits, 0, "{cert:?}");
+    assert_eq!(cert.node_overlaps, 1, "{cert:?}");
+    assert!(!cert.certified, "{cert:?}");
+}
+
+#[test]
+fn shrunk_isolated_node_keeps_hierarchy_exemptions() {
+    let g = hierarchical_isolated_graph();
+    let mut d = layout_and_route(&g, &RouteOptions::default()).unwrap();
+    let clean = verify_connectivity(&g, &d);
+    assert!(clean.certified, "{clean:?}");
+    assert_eq!(clean.wire_node_hits, 0, "{clean:?}");
+    assert_eq!(clean.node_overlaps, 0, "{clean:?}");
+
+    let isolated = d.nodes.iter_mut().find(|n| n.id == 3).unwrap();
+    isolated.h = 1;
+    assert_shrunk_isolated_keeps_hierarchy(&verify_connectivity(&g, &d));
+
+    let bytes = encode_sor1(&d).expect("shrunk isolated node must encode");
+    let decoded = decode_sor1(&bytes).expect("shrunk isolated node must decode");
+    assert_shrunk_isolated_keeps_hierarchy(&verify_connectivity(&g, &decoded));
+}

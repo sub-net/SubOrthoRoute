@@ -435,6 +435,68 @@ fn crc32c_table_byte(crc: u32, b: u8) -> u32 {
     TABLE[idx] ^ (crc >> 8)
 }
 
+fn crc32c_zero_byte(crc: u32) -> u32 {
+    crc32c_table_byte(crc, 0)
+}
+
+fn gf2_mat_identity() -> [u32; 32] {
+    let mut m = [0u32; 32];
+    let mut i = 0usize;
+    while i < 32 {
+        m[i] = 1u32 << i;
+        i += 1;
+    }
+    m
+}
+
+fn gf2_mat_apply(cols: &[u32; 32], mut v: u32) -> u32 {
+    let mut out = 0u32;
+    let mut i = 0usize;
+    while i < 32 {
+        if (v & 1) != 0 {
+            out ^= cols[i];
+        }
+        v >>= 1;
+        i += 1;
+    }
+    out
+}
+
+fn gf2_mat_mul(a: &[u32; 32], b: &[u32; 32]) -> [u32; 32] {
+    let mut out = [0u32; 32];
+    let mut i = 0usize;
+    while i < 32 {
+        out[i] = gf2_mat_apply(a, b[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Shift a CRC-32C register across `nbytes` zero bytes.
+///
+/// Uses GF(2) matrix exponentiation so the length stays a full `u64` and never
+/// truncates to `u32` on slices of 16 GiB or more.
+fn crc32c_shift_zero_bytes(crc: u32, mut nbytes: u64) -> u32 {
+    if nbytes == 0 {
+        return crc;
+    }
+    let mut op = [0u32; 32];
+    let mut i = 0usize;
+    while i < 32 {
+        op[i] = crc32c_zero_byte(1u32 << i);
+        i += 1;
+    }
+    let mut acc = gf2_mat_identity();
+    while nbytes != 0 {
+        if (nbytes & 1) != 0 {
+            acc = gf2_mat_mul(&op, &acc);
+        }
+        op = gf2_mat_mul(&op, &op);
+        nbytes >>= 1;
+    }
+    gf2_mat_apply(&acc, crc)
+}
+
 #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
 mod x86 {
     use super::*;
@@ -472,11 +534,8 @@ mod x86 {
         y
     }
 
-    fn crc_shift_bytes(mut crc: u32, nbytes: u32) -> u32 {
-        for _ in 0..nbytes {
-            crc = crc32c_table_byte(crc, 0);
-        }
-        crc
+    fn crc_shift_bytes(crc: u32, nbytes: u64) -> u32 {
+        crc32c_shift_zero_bytes(crc, nbytes)
     }
 
     fn reduce_poly32(mut x: u64) -> u32 {
@@ -498,7 +557,7 @@ mod x86 {
     }
 
     #[target_feature(enable = "pclmulqdq", enable = "sse2")]
-    unsafe fn crc_shift_pclmul(crc: u32, nbytes: u32) -> u32 {
+    unsafe fn crc_shift_pclmul(crc: u32, nbytes: u64) -> u32 {
         if nbytes == 0 {
             return crc;
         }
@@ -529,7 +588,7 @@ mod x86 {
                 *lane = unsafe { _mm_crc32_u64(*lane as u64, v) as u32 };
             }
         }
-        let span = (per * 8) as u32;
+        let span = (per * 8) as u64;
         let mut crc = lanes[0];
         for &lane in lanes.iter().skip(1) {
             // SAFETY: PCLMUL is enabled. The combine uses the SIMD product.
@@ -939,5 +998,77 @@ mod wasm {
             }
         }
         illegal
+    }
+}
+
+#[cfg(test)]
+mod crc_shift_u64_tests {
+    use super::*;
+
+    const CRC32C_POLY_REV: u32 = 0x82F6_3B78;
+
+    fn naive_shift_zero_bytes(mut crc: u32, nbytes: u64) -> u32 {
+        for _ in 0..nbytes {
+            crc = crc32c_zero_byte(crc);
+        }
+        crc
+    }
+
+    fn crc32c_zero_bit(crc: u32) -> u32 {
+        if (crc & 1) != 0 {
+            (crc >> 1) ^ CRC32C_POLY_REV
+        } else {
+            crc >> 1
+        }
+    }
+
+    /// Independent bit-length shift via GF(2) matrix powers of one zero bit.
+    fn poly_shift_zero_bits(crc: u32, mut bits: u64) -> u32 {
+        if bits == 0 {
+            return crc;
+        }
+        let mut op = [0u32; 32];
+        let mut i = 0usize;
+        while i < 32 {
+            op[i] = crc32c_zero_bit(1u32 << i);
+            i += 1;
+        }
+        let mut acc = gf2_mat_identity();
+        while bits != 0 {
+            if (bits & 1) != 0 {
+                acc = gf2_mat_mul(&op, &acc);
+            }
+            op = gf2_mat_mul(&op, &op);
+            bits >>= 1;
+        }
+        gf2_mat_apply(&acc, crc)
+    }
+
+    #[test]
+    fn crc32c_shift_matches_naive_and_poly_for_short_lengths() {
+        let seeds = [0u32, 1, 0x8000_0000, 0xE306_9283, !0u32];
+        for &seed in &seeds {
+            for nbytes in 0u64..48 {
+                let got = crc32c_shift_zero_bytes(seed, nbytes);
+                assert_eq!(got, naive_shift_zero_bytes(seed, nbytes), "naive {nbytes}");
+                assert_eq!(got, poly_shift_zero_bits(seed, nbytes * 8), "poly {nbytes}");
+            }
+        }
+    }
+
+    #[test]
+    fn crc32c_shift_keeps_u64_length_past_u32_max() {
+        let nbytes = u64::from(u32::MAX) + 1;
+        let bits = nbytes * 8;
+        assert!(bits > u64::from(u32::MAX));
+        let seed = 0x8000_0000;
+        let got = crc32c_shift_zero_bytes(seed, nbytes);
+        let expect = poly_shift_zero_bits(seed, bits);
+        assert_eq!(got, expect);
+        // A truncated u32 length of 0 would leave the seed unchanged.
+        assert_ne!(got, seed);
+        assert_ne!(got, crc32c_shift_zero_bytes(seed, 0));
+        // Truncation of nbytes to u32 would also match a shift of 0 here.
+        assert_eq!(nbytes as u32, 0);
     }
 }
