@@ -893,17 +893,56 @@ fn greedy_hitting_set_size(sets: &BTreeSet<BTreeSet<usize>>) -> usize {
     k
 }
 
+/// Each chosen root hits at most `max_freq` sets, so `ceil(n / max_freq)` is admissible.
 fn hitting_set_lower_bound(sets: &BTreeSet<BTreeSet<usize>>) -> usize {
-    let max_sz = sets.iter().map(BTreeSet::len).max().unwrap_or(1).max(1);
-    sets.len().div_ceil(max_sz)
+    let mut freq: BTreeMap<usize, usize> = BTreeMap::new();
+    for set in sets {
+        for &root in set {
+            *freq.entry(root).or_insert(0) += 1;
+        }
+    }
+    let max_freq = freq.values().copied().max().unwrap_or(0);
+    sets.len().div_ceil(max_freq.max(1))
+}
+
+/// Drop every set that strictly contains another remaining set.
+fn remove_supersets(sets: &mut BTreeSet<BTreeSet<usize>>) {
+    let snapshot: Vec<BTreeSet<usize>> = sets.iter().cloned().collect();
+    sets.retain(|s| !snapshot.iter().any(|t| t != s && t.is_subset(s)));
+}
+
+/// Split `sets` into components: two sets that share a root stay together.
+fn hitting_set_components(sets: &BTreeSet<BTreeSet<usize>>) -> Vec<BTreeSet<BTreeSet<usize>>> {
+    let items: Vec<BTreeSet<usize>> = sets.iter().cloned().collect();
+    let n = items.len();
+    let mut uf = UnionFind::new(n);
+    for i in 0..n {
+        for j in (i + 1)..n {
+            if !items[i].is_disjoint(&items[j]) {
+                uf.union(i, j);
+            }
+        }
+    }
+    let mut groups: BTreeMap<usize, BTreeSet<BTreeSet<usize>>> = BTreeMap::new();
+    for (i, item) in items.into_iter().enumerate() {
+        groups.entry(uf.find(i)).or_default().insert(item);
+    }
+    groups.into_values().collect()
 }
 
 fn branch_smallest_set(sets: &BTreeSet<BTreeSet<usize>>, chosen: usize, best: &mut usize) {
-    if chosen >= *best {
-        return;
-    }
     if sets.is_empty() {
         *best = chosen;
+        return;
+    }
+    if chosen + 1 >= *best {
+        return;
+    }
+    if common_hitting_root(sets).is_some() {
+        *best = chosen + 1;
+        return;
+    }
+    if chosen + 2 >= *best {
         return;
     }
     if chosen + hitting_set_lower_bound(sets) >= *best {
@@ -933,19 +972,34 @@ fn exact_min_hitting_set_size(sets: &BTreeSet<BTreeSet<usize>>) -> usize {
     best
 }
 
+fn min_hitting_set_component(sets: &BTreeSet<BTreeSet<usize>>) -> usize {
+    if sets.is_empty() {
+        return 0;
+    }
+    if common_hitting_root(sets).is_some() {
+        return 1;
+    }
+    if sets.len() > 24 {
+        return greedy_hitting_set_size(sets);
+    }
+    exact_min_hitting_set_size(sets)
+}
+
 fn min_hitting_set_size(sets: &BTreeSet<BTreeSet<usize>>) -> usize {
     let mut remaining = sets.clone();
     let k = unit_propagate_hitting_set(&mut remaining);
     if remaining.is_empty() {
         return k;
     }
-    if common_hitting_root(&remaining).is_some() {
-        return k + 1;
+    remove_supersets(&mut remaining);
+    if remaining.is_empty() {
+        return k;
     }
-    if remaining.len() > 24 {
-        return k + greedy_hitting_set_size(&remaining);
+    let mut total = k;
+    for component in hitting_set_components(&remaining) {
+        total += min_hitting_set_component(&component);
     }
-    k + exact_min_hitting_set_size(&remaining)
+    total
 }
 
 /// Minimum conductor roots that hit every wired port. A port never joins two roots.
@@ -1197,5 +1251,57 @@ mod missing_links_from_port_roots_tests {
         let sets = [BTreeSet::new(), BTreeSet::new()];
         assert_eq!(missing_links_from_port_roots(&sets, 2), 1);
         assert_eq!(missing_links_from_port_roots(&[], 0), 0);
+    }
+
+    fn hitting_counterexample(a: usize, b: usize, c: usize) -> [BTreeSet<usize>; 8] {
+        [
+            roots(&[a, b, 10]),
+            roots(&[a, b, 11]),
+            roots(&[a, c, 12]),
+            roots(&[a, c, 13]),
+            roots(&[b, 20]),
+            roots(&[b, 21]),
+            roots(&[c, 22]),
+            roots(&[c, 23]),
+        ]
+    }
+
+    #[test]
+    fn max_sz_counterexample_needs_one_missing_link_under_labelings() {
+        let labels = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        for [a, b, c] in labels {
+            let sets = hitting_counterexample(a, b, c);
+            assert_eq!(
+                missing_links_from_port_roots(&sets, 0),
+                1,
+                "hitting-set counterexample must stay 1 for a={a} b={b} c={c}"
+            );
+        }
+    }
+
+    #[test]
+    fn superset_root_sets_need_no_missing_link() {
+        let sets = [roots(&[0, 1]), roots(&[0, 1, 2]), roots(&[1, 3])];
+        assert_eq!(missing_links_from_port_roots(&sets, 0), 0);
+    }
+
+    #[test]
+    fn disjoint_triangle_components_need_three_missing_links() {
+        let sets = [
+            roots(&[0, 1]),
+            roots(&[1, 2]),
+            roots(&[0, 2]),
+            roots(&[10, 11]),
+            roots(&[11, 12]),
+            roots(&[10, 12]),
+        ];
+        assert_eq!(missing_links_from_port_roots(&sets, 0), 3);
     }
 }
