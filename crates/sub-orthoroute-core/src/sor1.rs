@@ -544,7 +544,7 @@ pub fn decode_sor1(bytes: &[u8]) -> Result<RoutedDiagram, RouteError> {
             return Err(RouteError::InvalidGeometry);
         }
         let net_id = r_u32(payload, o + 16);
-        if !net_ids.is_empty() && !net_ids.contains(&net_id) {
+        if !net_ids.contains(&net_id) {
             return Err(RouteError::InvalidGeometry);
         }
         segments.push(WireSegment {

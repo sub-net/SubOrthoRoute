@@ -4,7 +4,7 @@ use sub_orthoroute_core::{
     crc32c, decode_sor1, encode_sor1, layout_and_route, try_build_tile_pyramid,
     verify_connectivity, verify_routed_diagram, NetSpec, NodeSpec, PlacedNode, PlacedPort,
     PortGraph, PortSpec, RouteError, RouteMode, RouteOptions, RoutedDiagram, RoutedNet, Side,
-    TilePyramid, WireSegment, FLAG_CERTIFIED, MAX_ZOOM,
+    TilePyramid, Via, WireSegment, FLAG_CERTIFIED, MAX_ZOOM,
 };
 
 fn synth_graph(node_count: u32) -> PortGraph {
@@ -2154,4 +2154,186 @@ fn uncovered_or_misowned_segments_fail_encode_and_verify() {
         RouteError::InvalidLayerCount
     );
     assert_uncertified_missing(&verify_connectivity(&g, &bad_layer));
+}
+
+fn two_node_netless_graph() -> PortGraph {
+    PortGraph {
+        nodes: vec![
+            NodeSpec {
+                id: 0,
+                parent_id: u32::MAX,
+                width: 8,
+                height: 6,
+                kind: 0,
+                depth_priority: 1,
+            },
+            NodeSpec {
+                id: 1,
+                parent_id: u32::MAX,
+                width: 8,
+                height: 6,
+                kind: 0,
+                depth_priority: 1,
+            },
+        ],
+        ports: Vec::new(),
+        nets: Vec::new(),
+    }
+}
+
+fn two_node_netless_diagram() -> RoutedDiagram {
+    RoutedDiagram {
+        flags: 0,
+        route_mode: RouteMode::BusRail,
+        layer_count: 2,
+        tile_size_m: 1.0,
+        target_aspect_ratio: 0.0,
+        bounds_w: 32,
+        bounds_h: 16,
+        crossing_count: 0,
+        nodes: vec![
+            PlacedNode {
+                id: 0,
+                parent_id: u32::MAX,
+                x: 0,
+                y: 0,
+                w: 8,
+                h: 6,
+                kind: 0,
+                rank_score: 0,
+            },
+            PlacedNode {
+                id: 1,
+                parent_id: u32::MAX,
+                x: 16,
+                y: 0,
+                w: 8,
+                h: 6,
+                kind: 0,
+                rank_score: 0,
+            },
+        ],
+        ports: Vec::new(),
+        nets: Vec::new(),
+        segments: Vec::new(),
+        vias: Vec::new(),
+        cells: Vec::new(),
+        pyramid: TilePyramid {
+            max_zoom: 0,
+            tiles: Vec::new(),
+        },
+    }
+}
+
+fn craft_empty_net_unknown_via_bytes() -> Vec<u8> {
+    let clean = two_node_netless_diagram();
+    let bytes = encode_sor1(&clean).expect("empty two-node diagram must encode");
+    let payload_len = u64::from_le_bytes(bytes[52..60].try_into().unwrap()) as usize;
+    let unpadded = clean.nodes.len() * 32;
+    let mut payload = bytes[64..64 + payload_len].to_vec();
+    payload.truncate(unpadded);
+    payload.extend_from_slice(&0i32.to_le_bytes());
+    payload.extend_from_slice(&0i32.to_le_bytes());
+    payload.extend_from_slice(&99u32.to_le_bytes());
+    payload.push(0);
+    payload.push(1);
+    payload.extend_from_slice(&0u16.to_le_bytes());
+    let pad = (8 - (payload.len() % 8)) % 8;
+    payload.resize(payload.len() + pad, 0);
+    let mut out = bytes[..64].to_vec();
+    out[28..32].copy_from_slice(&1u32.to_le_bytes());
+    out[52..60].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+    out.extend_from_slice(&payload);
+    out.extend_from_slice(&0u32.to_le_bytes());
+    recrc(&mut out);
+    out
+}
+
+#[test]
+fn empty_net_unknown_via_is_rejected_everywhere() {
+    let g = two_node_netless_graph();
+    let mut d = two_node_netless_diagram();
+    assert!(verify_connectivity(&g, &d).certified);
+    assert!(verify_routed_diagram(&d).certified);
+    encode_sor1(&d).unwrap();
+
+    d.vias.push(Via {
+        x: 0,
+        y: 0,
+        net_id: 99,
+        from_layer: 0,
+        to_layer: 1,
+    });
+    assert_eq!(encode_sor1(&d).unwrap_err(), RouteError::InvalidGeometry);
+    let cert = verify_connectivity(&g, &d);
+    assert!(!cert.certified, "{cert:?}");
+    assert!(cert.missing_links > 0, "{cert:?}");
+    let recon = verify_routed_diagram(&d);
+    assert!(!recon.certified, "{recon:?}");
+
+    let crafted = craft_empty_net_unknown_via_bytes();
+    assert_eq!(
+        decode_sor1(&crafted).unwrap_err(),
+        RouteError::InvalidGeometry
+    );
+}
+
+fn assert_invalid_layer_count(graph: &PortGraph, diagram: &RoutedDiagram) {
+    assert_eq!(
+        encode_sor1(diagram).unwrap_err(),
+        RouteError::InvalidLayerCount
+    );
+    let cert = verify_connectivity(graph, diagram);
+    assert!(!cert.certified, "{cert:?}");
+    assert!(cert.missing_links > 0, "{cert:?}");
+    let recon = verify_routed_diagram(diagram);
+    assert!(!recon.certified, "{recon:?}");
+    assert!(recon.missing_links > 0, "{recon:?}");
+}
+
+#[test]
+fn invalid_layer_count_fails_both_certifiers() {
+    let g = two_port_graph();
+    let clean = layout_and_route(&g, &RouteOptions::default()).unwrap();
+    assert!(verify_connectivity(&g, &clean).certified);
+    assert!(verify_routed_diagram(&clean).certified);
+
+    let mut too_many = clean.clone();
+    too_many.layer_count = 17;
+    assert_invalid_layer_count(&g, &too_many);
+
+    let empty_g = two_node_netless_graph();
+    let mut empty = two_node_netless_diagram();
+    assert!(verify_connectivity(&empty_g, &empty).certified);
+    empty.layer_count = 0;
+    assert_invalid_layer_count(&empty_g, &empty);
+
+    empty.layer_count = 17;
+    assert_invalid_layer_count(&empty_g, &empty);
+}
+
+fn shortened_crossing_stub(reverse_ports: bool) -> (PortGraph, RoutedDiagram) {
+    let mut g = crossing_graph();
+    let mut d = crossing_diagram();
+    d.segments[0].y1 = 8;
+    if reverse_ports {
+        g.nets[0].port_ids = vec![2, 1];
+        d.nets[0].port_ids = vec![2, 1];
+    }
+    (g, d)
+}
+
+fn assert_shortened_stub_diagnostics(cert: &sub_orthoroute_core::CertificateReport) {
+    assert_eq!(cert.missing_links, 1, "{cert:?}");
+    assert_eq!(cert.unintended_shorts, 1, "{cert:?}");
+    assert!(!cert.certified, "{cert:?}");
+}
+
+#[test]
+fn shortened_crossing_stub_diagnostics_ignore_port_order() {
+    for reverse in [false, true] {
+        let (g, d) = shortened_crossing_stub(reverse);
+        assert_shortened_stub_diagnostics(&verify_connectivity(&g, &d));
+        assert_shortened_stub_diagnostics(&verify_routed_diagram(&d));
+    }
 }

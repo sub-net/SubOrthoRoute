@@ -181,6 +181,9 @@ pub unsafe extern "C" fn sub_orthoroute_verify(
     if sor1_bytes.is_null() || out_certified.is_null() {
         return set_err(SUB_ORTHOROUTE_ERR_NULL, "null pointer");
     }
+    unsafe {
+        *out_certified = 0;
+    }
     match catch_unwind(AssertUnwindSafe(|| {
         let bytes = slice::from_raw_parts(sor1_bytes, len);
         let diag = decode_sor1(bytes)?;
@@ -257,7 +260,9 @@ pub extern "C" fn sub_orthoroute_error() -> *const c_char {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sub_orthoroute_core::{PlacedNode, PlacedPort, RoutedNet, TilePyramid, WireSegment};
+    use sub_orthoroute_core::{
+        crc32c, PlacedNode, PlacedPort, RoutedNet, TilePyramid, WireSegment,
+    };
 
     #[test]
     fn failed_solve_clears_out_buf() {
@@ -454,6 +459,87 @@ mod tests {
         let mut certified = 1u8;
         let rc = unsafe { sub_orthoroute_verify(bytes.as_ptr(), bytes.len(), &mut certified) };
         assert_eq!(rc, SUB_ORTHOROUTE_OK);
+        assert_eq!(certified, 0);
+    }
+
+    fn recrc(bytes: &mut [u8]) {
+        let payload_len = u64::from_le_bytes(bytes[52..60].try_into().unwrap()) as usize;
+        let payload_end = 64 + payload_len;
+        let pcrc = crc32c(&bytes[64..payload_end]);
+        bytes[payload_end..payload_end + 4].copy_from_slice(&pcrc.to_le_bytes());
+        let hc = crc32c(&bytes[0..60]);
+        bytes[60..64].copy_from_slice(&hc.to_le_bytes());
+    }
+
+    fn empty_net_unknown_via_bytes() -> Vec<u8> {
+        let diagram = sub_orthoroute_core::RoutedDiagram {
+            flags: 0,
+            route_mode: RouteMode::BusRail,
+            layer_count: 2,
+            tile_size_m: 1.0,
+            target_aspect_ratio: 0.0,
+            bounds_w: 32,
+            bounds_h: 16,
+            crossing_count: 0,
+            nodes: vec![
+                PlacedNode {
+                    id: 0,
+                    parent_id: u32::MAX,
+                    x: 0,
+                    y: 0,
+                    w: 8,
+                    h: 6,
+                    kind: 0,
+                    rank_score: 0,
+                },
+                PlacedNode {
+                    id: 1,
+                    parent_id: u32::MAX,
+                    x: 16,
+                    y: 0,
+                    w: 8,
+                    h: 6,
+                    kind: 0,
+                    rank_score: 0,
+                },
+            ],
+            ports: Vec::new(),
+            nets: Vec::new(),
+            segments: Vec::new(),
+            vias: Vec::new(),
+            cells: Vec::new(),
+            pyramid: TilePyramid {
+                max_zoom: 0,
+                tiles: Vec::new(),
+            },
+        };
+        let bytes = encode_sor1(&diagram).expect("empty two-node diagram must encode");
+        let payload_len = u64::from_le_bytes(bytes[52..60].try_into().unwrap()) as usize;
+        let unpadded = diagram.nodes.len() * 32;
+        let mut payload = bytes[64..64 + payload_len].to_vec();
+        payload.truncate(unpadded);
+        payload.extend_from_slice(&0i32.to_le_bytes());
+        payload.extend_from_slice(&0i32.to_le_bytes());
+        payload.extend_from_slice(&99u32.to_le_bytes());
+        payload.push(0);
+        payload.push(1);
+        payload.extend_from_slice(&0u16.to_le_bytes());
+        let pad = (8 - (payload.len() % 8)) % 8;
+        payload.resize(payload.len() + pad, 0);
+        let mut out = bytes[..64].to_vec();
+        out[28..32].copy_from_slice(&1u32.to_le_bytes());
+        out[52..60].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+        out.extend_from_slice(&payload);
+        out.extend_from_slice(&0u32.to_le_bytes());
+        recrc(&mut out);
+        out
+    }
+
+    #[test]
+    fn ffi_verify_rejects_empty_net_unknown_via() {
+        let bytes = empty_net_unknown_via_bytes();
+        let mut certified = 1u8;
+        let _rc = unsafe { sub_orthoroute_verify(bytes.as_ptr(), bytes.len(), &mut certified) };
         assert_eq!(certified, 0);
     }
 }

@@ -142,16 +142,20 @@ pub(crate) fn graph_hierarchy_is_valid(nodes: &[NodeSpec]) -> bool {
 
 /// Exact segment coverage, ownership, orthogonality, and layer checks.
 ///
-/// Matches `decode_sor1`: every net range stays inside `segments`, no segment
-/// is covered twice, every covered segment has `seg.net_id == net.net_id`,
-/// every segment is covered once, every segment is orthogonal with a legal
-/// layer, and every via uses legal layers (and a known `net_id` when nets exist).
+/// Matches `decode_sor1`: `layer_count` is in `1..=16`, every net range stays
+/// inside `segments`, no segment is covered twice, every covered segment has
+/// `seg.net_id == net.net_id`, every segment is covered once, every segment is
+/// orthogonal with a legal layer, every segment and via references an existing
+/// `net_id`, and every via uses legal layers.
 pub(crate) fn routed_geometry_error(
     nets: &[crate::RoutedNet],
     segments: &[crate::WireSegment],
     vias: &[crate::Via],
     layer_count: u8,
 ) -> Option<crate::RouteError> {
+    if layer_count == 0 || layer_count > 16 {
+        return Some(crate::RouteError::InvalidLayerCount);
+    }
     let mut covered = vec![false; segments.len()];
     for net in nets {
         let Some(end) = net.seg_start.checked_add(net.seg_count) else {
@@ -183,7 +187,7 @@ pub(crate) fn routed_geometry_error(
         if s.layer >= layer_count {
             return Some(crate::RouteError::InvalidLayerCount);
         }
-        if !net_ids.is_empty() && !net_ids.contains(&s.net_id) {
+        if !net_ids.contains(&s.net_id) {
             return Some(crate::RouteError::InvalidGeometry);
         }
     }
@@ -191,7 +195,7 @@ pub(crate) fn routed_geometry_error(
         if v.from_layer >= layer_count || v.to_layer >= layer_count {
             return Some(crate::RouteError::InvalidLayerCount);
         }
-        if !net_ids.is_empty() && !net_ids.contains(&v.net_id) {
+        if !net_ids.contains(&v.net_id) {
             return Some(crate::RouteError::InvalidGeometry);
         }
     }
@@ -723,21 +727,27 @@ pub fn verify_connectivity(graph: &PortGraph, diagram: &RoutedDiagram) -> Certif
             continue;
         }
         let mut expected: Option<usize> = None;
+        let mut net_roots_seen: BTreeSet<usize> = BTreeSet::new();
         for &pid in &net.port_ids {
             match (expected, port_roots.get(&pid).copied()) {
                 (None, Some(r)) => {
                     expected = Some(r);
-                    if let Some(&prev_net) = root_owner.get(&r) {
-                        if prev_net != net.id {
-                            unintended_shorts += 1;
-                        }
-                    } else {
-                        root_owner.insert(r, net.id);
-                    }
                 }
                 (Some(er), Some(r)) if r != er => missing_links += 1,
                 (_, None) => missing_links += 1,
                 _ => {}
+            }
+            if let Some(&r) = port_roots.get(&pid) {
+                net_roots_seen.insert(r);
+            }
+        }
+        for r in net_roots_seen {
+            if let Some(&prev_net) = root_owner.get(&r) {
+                if prev_net != net.id {
+                    unintended_shorts += 1;
+                }
+            } else {
+                root_owner.insert(r, net.id);
             }
         }
     }
