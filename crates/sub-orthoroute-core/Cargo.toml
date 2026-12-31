@@ -1,0 +1,23 @@
+[package]
+name = "sub-orthoroute-core"
+description = "SubOrthoRoute: deterministic no_std + alloc port-constrained orthogonal graph layout, multi-layer bus/channel router, CDT sleeve router, semantic-zoom tile pyramid, and round-trip connectivity certifier"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["graph-layout", "orthogonal", "routing", "schematic", "no-std"]
+categories = ["algorithms", "data-structures", "no-std"]
+
+[lib]
+path = "src/lib.rs"
+crate-type = ["lib"]
+
+[features]
+default = []
+std = []
+
+[dependencies]
+libm = "0.2"

@@ -1,0 +1,19 @@
+[package]
+name = "sub-orthoroute-cli"
+description = "Command-line layout, routing, verification, SVG rendering, tile pyramid, and benchmark tool for SubOrthoRoute"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["graph-layout", "routing", "schematic", "svg", "cli"]
+categories = ["command-line-utilities", "algorithms"]
+
+[[bin]]
+name = "sub-orthoroute"
+path = "src/main.rs"
+
+[dependencies]
+sub-orthoroute-core = { path = "../sub-orthoroute-core", features = ["std"] }

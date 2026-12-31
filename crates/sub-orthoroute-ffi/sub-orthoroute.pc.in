@@ -1,0 +1,12 @@
+prefix=@PREFIX@
+exec_prefix=${prefix}
+libdir=@LIBDIR@
+includedir=@INCLUDEDIR@
+
+Name: sub-orthoroute
+Description: SubOrthoRoute deterministic port-constrained orthogonal layout, routing, and connectivity certifier
+URL: https://git.exil.es/algo/SubOrthoRoute
+Version: @VERSION@
+Libs: -L${libdir} -lsub_orthoroute
+Libs.private: -lpthread -ldl -lm
+Cflags: -I${includedir}

@@ -1,0 +1,338 @@
+#![no_std]
+#![forbid(unsafe_code)]
+
+extern crate alloc;
+
+pub mod cdt;
+pub mod crc32c;
+pub mod layout;
+pub mod pyramid;
+pub mod router;
+pub mod sor1;
+pub mod verify;
+
+use alloc::vec::Vec;
+
+pub use crc32c::crc32c;
+pub use pyramid::build_tile_pyramid;
+pub use router::layout_and_route;
+pub use sor1::{decode_sor1, encode_sor1, parse_sor1_header, Sor1Header};
+pub use verify::verify_connectivity;
+
+/// Wire format magic bytes for `SOR1`.
+pub const SOR1_MAGIC: [u8; 4] = *b"SOR1";
+/// Supported `SOR1` format version.
+pub const SOR1_VERSION: u8 = 1;
+/// Fixed header size of `SOR1` in bytes.
+pub const SOR1_HEADER_LEN: usize = 64;
+
+/// `SOR1` header flags.
+pub const FLAG_ORIGIN_BOTTOM_LEFT: u8 = 1 << 0;
+pub const FLAG_CERTIFIED: u8 = 1 << 1;
+pub const FLAG_HAS_TILE_PYRAMID: u8 = 1 << 2;
+pub const FLAG_HAS_SLEEVES: u8 = 1 << 3;
+pub const KNOWN_HEADER_FLAGS: u8 =
+    FLAG_ORIGIN_BOTTOM_LEFT | FLAG_CERTIFIED | FLAG_HAS_TILE_PYRAMID | FLAG_HAS_SLEEVES;
+
+/// Allocation-bomb caps enforced by `SOR1` encoding and decoding.
+pub const MAX_NODES: usize = 1_048_576;
+pub const MAX_PORTS: usize = 4_194_304;
+pub const MAX_NETS: usize = 4_194_304;
+pub const MAX_SEGMENTS: usize = 16_777_216;
+pub const MAX_TILES: usize = 1_048_576;
+pub const MAX_PAYLOAD_BYTES: usize = 1_073_741_824;
+
+/// Errors returned by `sub-orthoroute-core`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RouteError {
+    InvalidMagic,
+    UnsupportedVersion,
+    InvalidHeader,
+    HeaderCrcMismatch,
+    PayloadCrcMismatch,
+    TruncatedInput,
+    TrailingBytes,
+    PayloadTooLarge,
+    AllocationLimit,
+    InvalidRouteMode,
+    InvalidLayerCount,
+    InvalidScale,
+    InvalidGraph,
+    DuplicateId,
+    MissingPort,
+    ZeroSizeNode,
+    NonFiniteValue,
+    RoutingFailed,
+}
+
+impl core::fmt::Display for RouteError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let msg = match self {
+            Self::InvalidMagic => "invalid SOR1 magic bytes",
+            Self::UnsupportedVersion => "unsupported SOR1 version",
+            Self::InvalidHeader => "invalid SOR1 header field or unknown flags",
+            Self::HeaderCrcMismatch => "SOR1 header CRC32C mismatch",
+            Self::PayloadCrcMismatch => "SOR1 payload CRC32C mismatch",
+            Self::TruncatedInput => "truncated SOR1 input",
+            Self::TrailingBytes => "unexpected trailing bytes after SOR1 trailer",
+            Self::PayloadTooLarge => "SOR1 payload exceeds MAX_PAYLOAD_BYTES",
+            Self::AllocationLimit => "SOR1 offset or length overflows usize",
+            Self::InvalidRouteMode => "invalid route mode (expected 0..=2)",
+            Self::InvalidLayerCount => "invalid layer count (expected 1..=16)",
+            Self::InvalidScale => "tile_size_m must be finite and > 0",
+            Self::InvalidGraph => "invalid input port graph",
+            Self::DuplicateId => "duplicate node, port, or net ID",
+            Self::MissingPort => "net references unknown port",
+            Self::ZeroSizeNode => "node width and height must be positive",
+            Self::NonFiniteValue => "non-finite floating-point value",
+            Self::RoutingFailed => "router failed to complete orthogonal connection",
+        };
+        f.write_str(msg)
+    }
+}
+
+/// Port attachment side on a node box.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum Side {
+    North = 0,
+    East = 1,
+    South = 2,
+    West = 3,
+}
+
+impl Side {
+    pub const fn from_u8(v: u8) -> Result<Self, RouteError> {
+        match v {
+            0 => Ok(Self::North),
+            1 => Ok(Self::East),
+            2 => Ok(Self::South),
+            3 => Ok(Self::West),
+            _ => Err(RouteError::InvalidGraph),
+        }
+    }
+
+    pub const fn normal(self) -> (i32, i32) {
+        match self {
+            Self::North => (0, -1),
+            Self::East => (1, 0),
+            Self::South => (0, 1),
+            Self::West => (-1, 0),
+        }
+    }
+}
+
+/// Multi-layer routing strategy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum RouteMode {
+    ChannelGrid = 0,
+    BusRail = 1,
+    CdtSleeve = 2,
+}
+
+impl RouteMode {
+    pub const fn from_u8(v: u8) -> Result<Self, RouteError> {
+        match v {
+            0 => Ok(Self::ChannelGrid),
+            1 => Ok(Self::BusRail),
+            2 => Ok(Self::CdtSleeve),
+            _ => Err(RouteError::InvalidRouteMode),
+        }
+    }
+}
+
+/// Input node specification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NodeSpec {
+    pub id: u32,
+    pub parent_id: u32, // u32::MAX means root-level
+    pub width: u32,
+    pub height: u32,
+    pub kind: u16,
+    pub depth_priority: u32,
+}
+
+/// Input port specification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PortSpec {
+    pub id: u32,
+    pub node_id: u32,
+    pub side: Side,
+    pub offset: u32,
+    pub group_id: u32,
+    pub fixed_order: bool,
+}
+
+/// Input net connecting two or more ports.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NetSpec {
+    pub id: u32,
+    pub port_ids: Vec<u32>,
+    pub kind: u8, // 0 = signal, 1 = bus/rail
+    pub preferred_layer: u8,
+}
+
+/// Input hierarchical port-constrained graph.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PortGraph {
+    pub nodes: Vec<NodeSpec>,
+    pub ports: Vec<PortSpec>,
+    pub nets: Vec<NetSpec>,
+}
+
+/// Layout and routing options.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RouteOptions {
+    pub mode: RouteMode,
+    pub layer_count: u8,
+    pub tile_size_m: f32,
+    pub target_aspect_ratio: f32,
+    pub origin_bottom_left: bool,
+    pub barycenter_passes: usize,
+    pub channel_pitch: u32,
+    pub max_zoom: u8,
+    pub permute_port_groups: bool,
+    pub c_step: i64,
+    pub c_bend: i64,
+    pub c_cross: i64,
+    pub c_via: i64,
+}
+
+impl Default for RouteOptions {
+    fn default() -> Self {
+        Self {
+            mode: RouteMode::BusRail,
+            layer_count: 4,
+            tile_size_m: 1.0,
+            target_aspect_ratio: 0.0,
+            origin_bottom_left: false,
+            barycenter_passes: 14,
+            channel_pitch: 2,
+            max_zoom: 3,
+            permute_port_groups: true,
+            c_step: 1,
+            c_bend: 4,
+            c_cross: 20,
+            c_via: 12,
+        }
+    }
+}
+
+/// Placed node output record (matches `SOR1` 32-byte node layout).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlacedNode {
+    pub id: u32,
+    pub parent_id: u32,
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+    pub kind: u16,
+    pub rank_score: u32,
+}
+
+/// Placed port output record (matches `SOR1` 24-byte port layout).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlacedPort {
+    pub id: u32,
+    pub node_id: u32,
+    pub group_id: u32,
+    pub side: Side,
+    pub flags: u8, // bit0 = fixed_order
+    pub offset: u32,
+    pub x: i32,
+    pub y: i32,
+}
+
+/// Net output directory record (matches `SOR1` 16-byte net layout).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RoutedNet {
+    pub net_id: u32,
+    pub kind: u8,
+    pub layer: u8,
+    pub seg_start: u32,
+    pub seg_count: u32,
+}
+
+/// Orthogonal wire/bus segment (matches `SOR1` 24-byte segment layout).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WireSegment {
+    pub x0: i32,
+    pub y0: i32,
+    pub x1: i32,
+    pub y1: i32,
+    pub net_id: u32,
+    pub layer: u8,
+    pub flags: u8, // bit0 = bus, bit1 = sleeve_ortho
+}
+
+/// Explicit layer-transition via (matches `SOR1` 16-byte via layout).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Via {
+    pub x: i32,
+    pub y: i32,
+    pub net_id: u32,
+    pub from_layer: u8,
+    pub to_layer: u8,
+}
+
+/// Rendered tile-center chain cell for grid-oriented hosts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BeltCell {
+    pub x: i32,
+    pub y: i32,
+    pub incoming: Option<Side>,
+    pub outgoing: Option<Side>,
+    pub layer: u8,
+    pub is_via: bool,
+    pub net_id: u32,
+}
+
+/// One semantic-zoom quadtree tile record (matches `SOR1` 24-byte tile header).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TileRecord {
+    pub z: u8,
+    pub flags: u8,
+    pub tx: u32,
+    pub ty: u32,
+    pub node_ids: Vec<u32>,
+}
+
+/// Semantic-zoom tile pyramid.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TilePyramid {
+    pub max_zoom: u8,
+    pub tiles: Vec<TileRecord>,
+}
+
+/// Round-trip geometric connectivity certificate report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CertificateReport {
+    pub certified: bool,
+    pub missing_links: usize,
+    pub unintended_shorts: usize,
+    pub node_overlaps: usize,
+    pub illegal_shared_segments: usize,
+    pub dangling_stubs: usize,
+}
+
+/// Complete routed diagram and optional tile pyramid.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RoutedDiagram {
+    pub flags: u8,
+    pub route_mode: RouteMode,
+    pub layer_count: u8,
+    pub tile_size_m: f32,
+    pub target_aspect_ratio: f32,
+    pub bounds_w: i32,
+    pub bounds_h: i32,
+    pub crossing_count: u32,
+    pub nodes: Vec<PlacedNode>,
+    pub ports: Vec<PlacedPort>,
+    pub nets: Vec<RoutedNet>,
+    pub segments: Vec<WireSegment>,
+    pub vias: Vec<Via>,
+    pub cells: Vec<BeltCell>,
+    pub pyramid: TilePyramid,
+}

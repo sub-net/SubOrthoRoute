@@ -1,0 +1,19 @@
+[package]
+name = "sub-orthoroute-ffi"
+description = "Panic-safe C99 FFI bindings (cdylib + staticlib + rlib) for SubOrthoRoute"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["graph-layout", "routing", "ffi", "c99"]
+categories = ["algorithms", "api-bindings"]
+
+[lib]
+name = "sub_orthoroute"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+sub-orthoroute-core = { path = "../sub-orthoroute-core", features = ["std"] }

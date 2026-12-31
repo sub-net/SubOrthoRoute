@@ -1,0 +1,19 @@
+[package]
+name = "sub-orthoroute-wasm"
+description = "Pure-Rust WebAssembly (wasm-bindgen) bindings for SubOrthoRoute"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["graph-layout", "routing", "wasm", "webassembly"]
+categories = ["algorithms", "wasm"]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+sub-orthoroute-core = { path = "../sub-orthoroute-core" }
+wasm-bindgen = "0.2"
