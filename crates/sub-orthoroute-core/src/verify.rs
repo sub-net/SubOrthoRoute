@@ -140,6 +140,64 @@ pub(crate) fn graph_hierarchy_is_valid(nodes: &[NodeSpec]) -> bool {
     hierarchy_pairs_are_valid(nodes.len(), |i| nodes[i].id, |i| nodes[i].parent_id)
 }
 
+/// Exact segment coverage, ownership, orthogonality, and layer checks.
+///
+/// Matches `decode_sor1`: every net range stays inside `segments`, no segment
+/// is covered twice, every covered segment has `seg.net_id == net.net_id`,
+/// every segment is covered once, every segment is orthogonal with a legal
+/// layer, and every via uses legal layers (and a known `net_id` when nets exist).
+pub(crate) fn routed_geometry_error(
+    nets: &[crate::RoutedNet],
+    segments: &[crate::WireSegment],
+    vias: &[crate::Via],
+    layer_count: u8,
+) -> Option<crate::RouteError> {
+    let mut covered = vec![false; segments.len()];
+    for net in nets {
+        let Some(end) = net.seg_start.checked_add(net.seg_count) else {
+            return Some(crate::RouteError::InvalidGeometry);
+        };
+        if (end as usize) > segments.len() {
+            return Some(crate::RouteError::InvalidGeometry);
+        }
+        let start = net.seg_start as usize;
+        let end = end as usize;
+        for i in start..end {
+            if covered[i] {
+                return Some(crate::RouteError::InvalidGeometry);
+            }
+            covered[i] = true;
+            if segments[i].net_id != net.net_id {
+                return Some(crate::RouteError::InvalidGeometry);
+            }
+        }
+    }
+    if covered.iter().any(|&c| !c) {
+        return Some(crate::RouteError::InvalidGeometry);
+    }
+    let net_ids: BTreeSet<u32> = nets.iter().map(|n| n.net_id).collect();
+    for s in segments {
+        if s.x0 != s.x1 && s.y0 != s.y1 {
+            return Some(crate::RouteError::InvalidGeometry);
+        }
+        if s.layer >= layer_count {
+            return Some(crate::RouteError::InvalidLayerCount);
+        }
+        if !net_ids.is_empty() && !net_ids.contains(&s.net_id) {
+            return Some(crate::RouteError::InvalidGeometry);
+        }
+    }
+    for v in vias {
+        if v.from_layer >= layer_count || v.to_layer >= layer_count {
+            return Some(crate::RouteError::InvalidLayerCount);
+        }
+        if !net_ids.is_empty() && !net_ids.contains(&v.net_id) {
+            return Some(crate::RouteError::InvalidGeometry);
+        }
+    }
+    None
+}
+
 fn port_attached_to_node(node: &crate::PlacedNode, port: &crate::PlacedPort) -> bool {
     if node.w == 0 || node.h == 0 {
         return false;
@@ -527,7 +585,18 @@ pub fn verify_connectivity(graph: &PortGraph, diagram: &RoutedDiagram) -> Certif
         && placed_hierarchy_is_valid(&diagram.nodes)
         && graph_diagram_parents_agree(graph, diagram);
     let (ports_ok, bad_ports) = ports_and_nets_agree(graph, diagram);
-    let (nets_ok, bad_nets) = nets_agree(graph, diagram);
+    let (mut nets_ok, mut bad_nets) = nets_agree(graph, diagram);
+    if routed_geometry_error(
+        &diagram.nets,
+        &diagram.segments,
+        &diagram.vias,
+        diagram.layer_count,
+    )
+    .is_some()
+    {
+        nets_ok = false;
+        bad_nets += 1;
+    }
     let mut node_overlaps = count_node_overlaps(diagram, hierarchy_ok);
     if !hierarchy_ok && diagram.nodes.len() < 2 {
         node_overlaps = node_overlaps.saturating_add(1);
@@ -587,7 +656,8 @@ pub fn verify_connectivity(graph: &PortGraph, diagram: &RoutedDiagram) -> Certif
         }
     }
 
-    // Same-layer perpendicular crossings of different nets are shorts.
+    // Same-layer perpendicular crossings join at the intersection, whatever
+    // `net_id` the segments declare.
     let mut horiz: Vec<&crate::WireSegment> = Vec::new();
     let mut vert: Vec<&crate::WireSegment> = Vec::new();
     for s in &diagram.segments {
@@ -600,7 +670,7 @@ pub fn verify_connectivity(graph: &PortGraph, diagram: &RoutedDiagram) -> Certif
     for h in &horiz {
         let (hx0, hx1) = (h.x0.min(h.x1), h.x0.max(h.x1));
         for v in &vert {
-            if h.layer != v.layer || h.net_id == v.net_id {
+            if h.layer != v.layer {
                 continue;
             }
             let (vy0, vy1) = (v.y0.min(v.y1), v.y0.max(v.y1));

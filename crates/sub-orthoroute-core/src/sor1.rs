@@ -236,13 +236,6 @@ pub fn encode_sor1(d: &RoutedDiagram) -> Result<Vec<u8>, RouteError> {
         if net.layer >= d.layer_count {
             return Err(RouteError::InvalidLayerCount);
         }
-        let end = net
-            .seg_start
-            .checked_add(net.seg_count)
-            .ok_or(RouteError::AllocationLimit)?;
-        if end as usize > d.segments.len() {
-            return Err(RouteError::InvalidGeometry);
-        }
         payload.extend_from_slice(&net.net_id.to_le_bytes());
         payload.push(net.kind);
         payload.push(net.layer);
@@ -272,6 +265,11 @@ pub fn encode_sor1(d: &RoutedDiagram) -> Result<Vec<u8>, RouteError> {
             }
             payload.extend_from_slice(&pid.to_le_bytes());
         }
+    }
+    if let Some(err) =
+        crate::verify::routed_geometry_error(&d.nets, &d.segments, &d.vias, d.layer_count)
+    {
+        return Err(err);
     }
 
     // 4. Segments (24 bytes each)
@@ -560,24 +558,6 @@ pub fn decode_sor1(bytes: &[u8]) -> Result<RoutedDiagram, RouteError> {
         });
     }
 
-    let mut covered = vec![false; segments.len()];
-    for net in &nets {
-        let start = net.seg_start as usize;
-        let end = start + net.seg_count as usize;
-        for (i, seg) in segments[start..end].iter().enumerate() {
-            if covered[start + i] {
-                return Err(RouteError::InvalidGeometry);
-            }
-            covered[start + i] = true;
-            if seg.net_id != net.net_id {
-                return Err(RouteError::InvalidGeometry);
-            }
-        }
-    }
-    if covered.iter().any(|&c| !c) {
-        return Err(RouteError::InvalidGeometry);
-    }
-
     let v_start = take(&mut pos, hdr.via_count as usize, 16)?;
     let mut vias = Vec::with_capacity(hdr.via_count as usize);
     for i in 0..hdr.via_count as usize {
@@ -594,6 +574,11 @@ pub fn decode_sor1(bytes: &[u8]) -> Result<RoutedDiagram, RouteError> {
             from_layer,
             to_layer,
         });
+    }
+    if let Some(err) =
+        crate::verify::routed_geometry_error(&nets, &segments, &vias, hdr.layer_count)
+    {
+        return Err(err);
     }
 
     let t_start = take(&mut pos, hdr.tile_count as usize, 24)?;

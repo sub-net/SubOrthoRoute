@@ -2,8 +2,9 @@
 
 use sub_orthoroute_core::{
     crc32c, decode_sor1, encode_sor1, layout_and_route, try_build_tile_pyramid,
-    verify_connectivity, verify_routed_diagram, NetSpec, NodeSpec, PortGraph, PortSpec, RouteError,
-    RouteMode, RouteOptions, Side, FLAG_CERTIFIED, MAX_ZOOM,
+    verify_connectivity, verify_routed_diagram, NetSpec, NodeSpec, PlacedNode, PlacedPort,
+    PortGraph, PortSpec, RouteError, RouteMode, RouteOptions, RoutedDiagram, RoutedNet, Side,
+    TilePyramid, WireSegment, FLAG_CERTIFIED, MAX_ZOOM,
 };
 
 fn synth_graph(node_count: u32) -> PortGraph {
@@ -647,11 +648,13 @@ fn decode_rejects_orphan_segments() {
         layer: 0,
         flags: 0,
     });
-    let bytes = encode_sor1(&orphan).unwrap();
     assert_eq!(
-        decode_sor1(&bytes).unwrap_err(),
+        encode_sor1(&orphan).unwrap_err(),
         RouteError::InvalidGeometry
     );
+    let cert = verify_connectivity(&g, &orphan);
+    assert!(!cert.certified, "{cert:?}");
+    assert!(cert.missing_links > 0, "{cert:?}");
 }
 
 fn same_side_parallel_graph(side: Side) -> PortGraph {
@@ -1808,4 +1811,347 @@ fn encode_rejects_duplicate_placed_ports() {
     let mut d = layout_and_route(&g, &RouteOptions::default()).unwrap();
     d.ports.push(d.ports[0]);
     assert_eq!(encode_sor1(&d).unwrap_err(), RouteError::DuplicateId);
+}
+
+fn crossing_graph() -> PortGraph {
+    PortGraph {
+        nodes: vec![
+            NodeSpec {
+                id: 0,
+                parent_id: u32::MAX,
+                width: 8,
+                height: 6,
+                kind: 0,
+                depth_priority: 1,
+            },
+            NodeSpec {
+                id: 1,
+                parent_id: u32::MAX,
+                width: 8,
+                height: 6,
+                kind: 0,
+                depth_priority: 1,
+            },
+            NodeSpec {
+                id: 2,
+                parent_id: u32::MAX,
+                width: 8,
+                height: 6,
+                kind: 0,
+                depth_priority: 1,
+            },
+            NodeSpec {
+                id: 3,
+                parent_id: u32::MAX,
+                width: 8,
+                height: 6,
+                kind: 0,
+                depth_priority: 1,
+            },
+        ],
+        ports: vec![
+            PortSpec {
+                id: 1,
+                node_id: 0,
+                side: Side::South,
+                offset: 4,
+                group_id: 1,
+                fixed_order: true,
+            },
+            PortSpec {
+                id: 2,
+                node_id: 1,
+                side: Side::South,
+                offset: 4,
+                group_id: 1,
+                fixed_order: true,
+            },
+            PortSpec {
+                id: 3,
+                node_id: 2,
+                side: Side::South,
+                offset: 4,
+                group_id: 2,
+                fixed_order: true,
+            },
+            PortSpec {
+                id: 4,
+                node_id: 3,
+                side: Side::North,
+                offset: 4,
+                group_id: 2,
+                fixed_order: true,
+            },
+        ],
+        nets: vec![
+            NetSpec {
+                id: 0,
+                port_ids: vec![1, 2],
+                kind: 0,
+                preferred_layer: 0,
+            },
+            NetSpec {
+                id: 1,
+                port_ids: vec![3, 4],
+                kind: 0,
+                preferred_layer: 0,
+            },
+        ],
+    }
+}
+
+fn crossing_diagram() -> RoutedDiagram {
+    RoutedDiagram {
+        flags: 0,
+        route_mode: RouteMode::BusRail,
+        layer_count: 1,
+        tile_size_m: 1.0,
+        target_aspect_ratio: 0.0,
+        bounds_w: 32,
+        bounds_h: 32,
+        crossing_count: 1,
+        nodes: vec![
+            PlacedNode {
+                id: 0,
+                parent_id: u32::MAX,
+                x: 0,
+                y: 0,
+                w: 8,
+                h: 6,
+                kind: 0,
+                rank_score: 0,
+            },
+            PlacedNode {
+                id: 1,
+                parent_id: u32::MAX,
+                x: 20,
+                y: 0,
+                w: 8,
+                h: 6,
+                kind: 0,
+                rank_score: 0,
+            },
+            PlacedNode {
+                id: 2,
+                parent_id: u32::MAX,
+                x: 10,
+                y: -20,
+                w: 8,
+                h: 6,
+                kind: 0,
+                rank_score: 0,
+            },
+            PlacedNode {
+                id: 3,
+                parent_id: u32::MAX,
+                x: 10,
+                y: 22,
+                w: 8,
+                h: 6,
+                kind: 0,
+                rank_score: 0,
+            },
+        ],
+        ports: vec![
+            PlacedPort {
+                id: 1,
+                node_id: 0,
+                group_id: 1,
+                side: Side::South,
+                flags: 1,
+                offset: 4,
+                x: 4,
+                y: 6,
+            },
+            PlacedPort {
+                id: 2,
+                node_id: 1,
+                group_id: 1,
+                side: Side::South,
+                flags: 1,
+                offset: 4,
+                x: 24,
+                y: 6,
+            },
+            PlacedPort {
+                id: 3,
+                node_id: 2,
+                group_id: 2,
+                side: Side::South,
+                flags: 1,
+                offset: 4,
+                x: 14,
+                y: -14,
+            },
+            PlacedPort {
+                id: 4,
+                node_id: 3,
+                group_id: 2,
+                side: Side::North,
+                flags: 1,
+                offset: 4,
+                x: 14,
+                y: 22,
+            },
+        ],
+        nets: vec![
+            RoutedNet {
+                net_id: 0,
+                kind: 0,
+                layer: 0,
+                seg_start: 0,
+                seg_count: 3,
+                port_ids: vec![1, 2],
+            },
+            RoutedNet {
+                net_id: 1,
+                kind: 0,
+                layer: 0,
+                seg_start: 3,
+                seg_count: 1,
+                port_ids: vec![3, 4],
+            },
+        ],
+        segments: vec![
+            WireSegment {
+                x0: 4,
+                y0: 6,
+                x1: 4,
+                y1: 10,
+                net_id: 0,
+                layer: 0,
+                flags: 0,
+            },
+            WireSegment {
+                x0: 4,
+                y0: 10,
+                x1: 24,
+                y1: 10,
+                net_id: 0,
+                layer: 0,
+                flags: 0,
+            },
+            WireSegment {
+                x0: 24,
+                y0: 10,
+                x1: 24,
+                y1: 6,
+                net_id: 0,
+                layer: 0,
+                flags: 0,
+            },
+            WireSegment {
+                x0: 14,
+                y0: -14,
+                x1: 14,
+                y1: 22,
+                net_id: 1,
+                layer: 0,
+                flags: 0,
+            },
+        ],
+        vias: Vec::new(),
+        cells: Vec::new(),
+        pyramid: TilePyramid {
+            max_zoom: 0,
+            tiles: Vec::new(),
+        },
+    }
+}
+
+fn reassign_crossing_segment(diagram: &RoutedDiagram) -> RoutedDiagram {
+    let mut stolen = diagram.clone();
+    let trunk = stolen.segments[1];
+    stolen.segments = vec![
+        stolen.segments[0],
+        stolen.segments[2],
+        stolen.segments[3],
+        WireSegment { net_id: 1, ..trunk },
+    ];
+    stolen.nets[0].seg_start = 0;
+    stolen.nets[0].seg_count = 2;
+    stolen.nets[1].seg_start = 2;
+    stolen.nets[1].seg_count = 2;
+    stolen
+}
+
+fn assert_shorted(cert: &sub_orthoroute_core::CertificateReport) {
+    assert!(!cert.certified, "{cert:?}");
+    assert!(cert.unintended_shorts >= 1, "{cert:?}");
+}
+
+#[test]
+fn reassigned_same_layer_crossing_is_a_short() {
+    let g = crossing_graph();
+    let clean = crossing_diagram();
+    let clean_cert = verify_connectivity(&g, &clean);
+    assert!(
+        clean_cert.unintended_shorts >= 1,
+        "clean crossing must short: {clean_cert:?}"
+    );
+    assert!(!clean_cert.certified, "{clean_cert:?}");
+
+    let stolen = reassign_crossing_segment(&clean);
+    assert_shorted(&verify_connectivity(&g, &stolen));
+    assert_shorted(&verify_routed_diagram(&stolen));
+
+    let bytes = encode_sor1(&stolen).expect("reassigned coverage must round-trip");
+    let decoded = decode_sor1(&bytes).expect("reassigned SOR1 must decode");
+    assert_shorted(&verify_connectivity(&g, &decoded));
+    assert_shorted(&verify_routed_diagram(&decoded));
+}
+
+#[test]
+fn uncovered_or_misowned_segments_fail_encode_and_verify() {
+    let g = two_port_graph();
+    let clean = layout_and_route(&g, &RouteOptions::default()).unwrap();
+    assert!(verify_connectivity(&g, &clean).certified);
+    encode_sor1(&clean).unwrap();
+
+    let mut uncovered = clean.clone();
+    uncovered.nets[0].seg_count = 0;
+    assert_eq!(
+        encode_sor1(&uncovered).unwrap_err(),
+        RouteError::InvalidGeometry
+    );
+    assert_uncertified_missing(&verify_connectivity(&g, &uncovered));
+    assert_uncertified_missing(&verify_routed_diagram(&uncovered));
+
+    let g2 = crossing_graph();
+    let two = crossing_diagram();
+    encode_sor1(&two).unwrap();
+
+    let mut overlap = two.clone();
+    overlap.nets[1].seg_start = overlap.nets[0].seg_start;
+    overlap.nets[1].seg_count = overlap.nets[0].seg_count;
+    assert_eq!(
+        encode_sor1(&overlap).unwrap_err(),
+        RouteError::InvalidGeometry
+    );
+    assert_uncertified_missing(&verify_connectivity(&g2, &overlap));
+
+    let mut mismatched = clean.clone();
+    mismatched.segments[0].net_id = 99;
+    assert_eq!(
+        encode_sor1(&mismatched).unwrap_err(),
+        RouteError::InvalidGeometry
+    );
+    assert_uncertified_missing(&verify_connectivity(&g, &mismatched));
+
+    let mut diagonal = clean.clone();
+    diagonal.segments[0].x1 = diagonal.segments[0].x0 + 3;
+    diagonal.segments[0].y1 = diagonal.segments[0].y0 + 3;
+    assert_eq!(
+        encode_sor1(&diagonal).unwrap_err(),
+        RouteError::InvalidGeometry
+    );
+    assert_uncertified_missing(&verify_connectivity(&g, &diagonal));
+
+    let mut bad_layer = clean.clone();
+    bad_layer.segments[0].layer = bad_layer.layer_count;
+    assert_eq!(
+        encode_sor1(&bad_layer).unwrap_err(),
+        RouteError::InvalidLayerCount
+    );
+    assert_uncertified_missing(&verify_connectivity(&g, &bad_layer));
 }
