@@ -175,6 +175,25 @@ pub fn encode_sor1(d: &RoutedDiagram) -> Result<Vec<u8>, RouteError> {
     {
         return Err(RouteError::PayloadTooLarge);
     }
+    if !crate::verify::placed_hierarchy_is_valid(&d.nodes) {
+        return Err(RouteError::InvalidGraph);
+    }
+    let mut node_ids = BTreeSet::new();
+    for n in &d.nodes {
+        if n.w == 0 || n.h == 0 {
+            return Err(RouteError::ZeroSizeNode);
+        }
+        node_ids.insert(n.id);
+    }
+    let mut port_ids = BTreeSet::new();
+    for p in &d.ports {
+        if !port_ids.insert(p.id) {
+            return Err(RouteError::DuplicateId);
+        }
+        if !node_ids.contains(&p.node_id) {
+            return Err(RouteError::InvalidGraph);
+        }
+    }
 
     let mut payload = Vec::new();
 
@@ -206,14 +225,13 @@ pub fn encode_sor1(d: &RoutedDiagram) -> Result<Vec<u8>, RouteError> {
     }
 
     // 3. Nets (16 bytes each)
-    let mut port_ids = BTreeSet::new();
-    for p in &d.ports {
-        port_ids.insert(p.id);
-    }
     let mut net_ids = BTreeSet::new();
     for net in &d.nets {
         if !net_ids.insert(net.net_id) {
             return Err(RouteError::DuplicateId);
+        }
+        if net.port_ids.len() < 2 {
+            return Err(RouteError::InvalidGraph);
         }
         if net.layer >= d.layer_count {
             return Err(RouteError::InvalidLayerCount);
@@ -481,6 +499,9 @@ pub fn decode_sor1(bytes: &[u8]) -> Result<RoutedDiagram, RouteError> {
         }
         let count = r_u32(payload, pos) as usize;
         pos += 4;
+        if count < 2 {
+            return Err(RouteError::InvalidGeometry);
+        }
         membership_words = membership_words
             .checked_add(1)
             .and_then(|v| v.checked_add(count))

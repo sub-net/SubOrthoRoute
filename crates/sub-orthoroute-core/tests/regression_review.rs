@@ -1233,7 +1233,22 @@ fn mutual_parent_coincident_nodes_fail_certificate() {
     let recon = verify_routed_diagram(&d);
     assert!(!recon.certified, "{recon:?}");
 
-    let mut bytes = encode_sor1(&d).unwrap();
+    assert_eq!(encode_sor1(&d).unwrap_err(), RouteError::InvalidGraph);
+
+    let clean = layout_and_route(&synth_graph(2), &RouteOptions::default()).unwrap();
+    let mut bytes = encode_sor1(&clean).unwrap();
+    let n0 = clean
+        .nodes
+        .iter()
+        .position(|n| n.id == clean.nodes[0].id)
+        .unwrap();
+    let n1 = clean
+        .nodes
+        .iter()
+        .position(|n| n.id == clean.nodes[1].id)
+        .unwrap();
+    bytes[64 + n0 * 32 + 4..64 + n0 * 32 + 8].copy_from_slice(&clean.nodes[1].id.to_le_bytes());
+    bytes[64 + n1 * 32 + 4..64 + n1 * 32 + 8].copy_from_slice(&clean.nodes[0].id.to_le_bytes());
     tamper_never_certifies(&mut bytes, &g);
 }
 
@@ -1651,4 +1666,146 @@ fn million_tall_three_node_single_layer_routes_fast() {
         elapsed.as_secs() < 5,
         "1_000_000-tall 3-node route took {elapsed:?}"
     );
+}
+
+fn unpadded_payload_len(d: &sub_orthoroute_core::RoutedDiagram) -> usize {
+    d.nodes.len() * 32
+        + d.ports.len() * 32
+        + d.nets.len() * 16
+        + d.nets
+            .iter()
+            .map(|n| 4 + n.port_ids.len() * 4)
+            .sum::<usize>()
+        + d.segments.len() * 24
+        + d.vias.len() * 16
+        + d.pyramid.tiles.len() * 24
+        + d.pyramid
+            .tiles
+            .iter()
+            .map(|t| t.node_ids.len() * 4)
+            .sum::<usize>()
+}
+
+fn craft_first_net_membership(
+    diagram: &sub_orthoroute_core::RoutedDiagram,
+    ids: &[u32],
+) -> Vec<u8> {
+    let bytes = encode_sor1(diagram).unwrap();
+    let mem_off =
+        64 + diagram.nodes.len() * 32 + diagram.ports.len() * 32 + diagram.nets.len() * 16;
+    let old_count = u32::from_le_bytes(bytes[mem_off..mem_off + 4].try_into().unwrap()) as usize;
+    let old_first = 4 + old_count * 4;
+    let unpadded = unpadded_payload_len(diagram);
+
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&bytes[64..mem_off]);
+    payload.extend_from_slice(&(ids.len() as u32).to_le_bytes());
+    for &id in ids {
+        payload.extend_from_slice(&id.to_le_bytes());
+    }
+    payload.extend_from_slice(&bytes[mem_off + old_first..64 + unpadded]);
+    let pad = (8 - (payload.len() % 8)) % 8;
+    payload.resize(payload.len() + pad, 0);
+
+    let mut out = bytes[..64].to_vec();
+    out[52..60].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+    out.extend_from_slice(&payload);
+    out.extend_from_slice(&0u32.to_le_bytes());
+    recrc(&mut out);
+    out
+}
+
+fn drop_first_segment(diagram: &mut sub_orthoroute_core::RoutedDiagram) {
+    diagram.segments.remove(0);
+    diagram.nets[0].seg_count = diagram.nets[0].seg_count.saturating_sub(1);
+    for net in diagram.nets.iter_mut().skip(1) {
+        net.seg_start = net.seg_start.saturating_sub(1);
+    }
+}
+
+fn assert_uncertified_missing(cert: &sub_orthoroute_core::CertificateReport) {
+    assert!(!cert.certified, "{cert:?}");
+    assert!(cert.missing_links > 0, "{cert:?}");
+}
+
+#[test]
+fn undersized_nets_are_rejected_everywhere() {
+    let clean_g = two_port_graph();
+    let clean = layout_and_route(&clean_g, &RouteOptions::default()).unwrap();
+    assert!(verify_connectivity(&clean_g, &clean).certified);
+    assert!(verify_routed_diagram(&clean).certified);
+
+    for members in [vec![902u32], Vec::new()] {
+        let mut g = clean_g.clone();
+        g.nets[0].port_ids = members.clone();
+        assert_eq!(
+            sub_orthoroute_core::layout::validate_graph(&g).unwrap_err(),
+            RouteError::InvalidGraph
+        );
+        assert_eq!(
+            layout_and_route(&g, &RouteOptions::default()).unwrap_err(),
+            RouteError::InvalidGraph
+        );
+
+        let mut d = clean.clone();
+        d.nets[0].port_ids = members.clone();
+        assert_eq!(encode_sor1(&d).unwrap_err(), RouteError::InvalidGraph);
+
+        let crafted = craft_first_net_membership(&clean, &members);
+        assert_eq!(
+            decode_sor1(&crafted).unwrap_err(),
+            RouteError::InvalidGeometry
+        );
+
+        let cert = verify_connectivity(&g, &clean);
+        assert_uncertified_missing(&cert);
+        let cert = verify_connectivity(&clean_g, &d);
+        assert_uncertified_missing(&cert);
+        let recon = verify_routed_diagram(&d);
+        assert_uncertified_missing(&recon);
+
+        let mut cut = clean.clone();
+        drop_first_segment(&mut cut);
+        cut.nets[0].port_ids = members;
+        let cert = verify_connectivity(&clean_g, &cut);
+        assert!(!cert.certified, "{cert:?}");
+        let recon = verify_routed_diagram(&cut);
+        assert!(!recon.certified, "{recon:?}");
+        assert_eq!(encode_sor1(&cut).unwrap_err(), RouteError::InvalidGraph);
+    }
+}
+
+#[test]
+fn diagram_only_malformed_nets_fail_direct_verify() {
+    let g = two_port_graph();
+    let clean = layout_and_route(&g, &RouteOptions::default()).unwrap();
+    assert!(verify_connectivity(&g, &clean).certified);
+
+    let mut repeated = clean.clone();
+    repeated.nets[0].port_ids = vec![301, 902, 301];
+    assert_uncertified_missing(&verify_connectivity(&g, &repeated));
+
+    let mut duplicate_id = clean.clone();
+    duplicate_id.nets.push(duplicate_id.nets[0].clone());
+    assert_uncertified_missing(&verify_connectivity(&g, &duplicate_id));
+
+    let mut unknown = clean.clone();
+    unknown.nets[0].port_ids = vec![301, 9999];
+    assert_uncertified_missing(&verify_connectivity(&g, &unknown));
+
+    let mut missing = clean.clone();
+    missing.nets.clear();
+    assert_uncertified_missing(&verify_connectivity(&g, &missing));
+
+    let mut mismatched = clean.clone();
+    mismatched.nets[0].net_id = 99;
+    assert_uncertified_missing(&verify_connectivity(&g, &mismatched));
+}
+
+#[test]
+fn encode_rejects_duplicate_placed_ports() {
+    let g = two_port_graph();
+    let mut d = layout_and_route(&g, &RouteOptions::default()).unwrap();
+    d.ports.push(d.ports[0]);
+    assert_eq!(encode_sor1(&d).unwrap_err(), RouteError::DuplicateId);
 }

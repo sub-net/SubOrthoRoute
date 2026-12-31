@@ -65,6 +65,9 @@ pub fn validate_graph(graph: &PortGraph) -> Result<(), RouteError> {
         if !net_ids.insert(net.id) {
             return Err(RouteError::DuplicateId);
         }
+        if net.port_ids.len() < 2 {
+            return Err(RouteError::InvalidGraph);
+        }
         let mut seen_in_net = BTreeSet::new();
         for &pid in &net.port_ids {
             if !port_ids.contains(&pid) {

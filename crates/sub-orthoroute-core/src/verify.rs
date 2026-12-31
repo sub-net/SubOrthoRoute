@@ -217,15 +217,91 @@ fn ports_and_nets_agree(graph: &PortGraph, diagram: &RoutedDiagram) -> (bool, us
         }
     }
 
-    let mut net_ids = BTreeSet::new();
+    (ok, bad)
+}
+
+/// Validate `graph.nets` and `diagram.nets`, then require exact membership agreement.
+/// Returns `(ok, offending_count)`.
+fn nets_agree(graph: &PortGraph, diagram: &RoutedDiagram) -> (bool, usize) {
+    let mut bad = 0usize;
+    let mut ok = true;
+
+    let graph_port_ids: BTreeSet<u32> = graph.ports.iter().map(|p| p.id).collect();
+    let diagram_port_ids: BTreeSet<u32> = diagram.ports.iter().map(|p| p.id).collect();
+
+    let mut graph_net_ids = BTreeSet::new();
     for net in &graph.nets {
-        if !net_ids.insert(net.id) {
+        if !graph_net_ids.insert(net.id) {
+            ok = false;
+            bad += 1;
+        }
+        if net.port_ids.len() < 2 {
             ok = false;
             bad += 1;
         }
         let mut seen = BTreeSet::new();
         for &pid in &net.port_ids {
+            if !graph_port_ids.contains(&pid) {
+                ok = false;
+                bad += 1;
+            }
             if !seen.insert(pid) {
+                ok = false;
+                bad += 1;
+            }
+        }
+    }
+
+    let mut diagram_net_ids = BTreeSet::new();
+    let mut diagram_members: BTreeMap<u32, BTreeSet<u32>> = BTreeMap::new();
+    for net in &diagram.nets {
+        if !diagram_net_ids.insert(net.net_id) {
+            ok = false;
+            bad += 1;
+        }
+        if net.port_ids.len() < 2 {
+            ok = false;
+            bad += 1;
+        }
+        if net.layer >= diagram.layer_count {
+            ok = false;
+            bad += 1;
+        }
+        match net.seg_start.checked_add(net.seg_count) {
+            Some(end) if (end as usize) <= diagram.segments.len() => {}
+            _ => {
+                ok = false;
+                bad += 1;
+            }
+        }
+        let mut seen = BTreeSet::new();
+        for &pid in &net.port_ids {
+            if !diagram_port_ids.contains(&pid) {
+                ok = false;
+                bad += 1;
+            }
+            if !seen.insert(pid) {
+                ok = false;
+                bad += 1;
+            }
+        }
+        diagram_members.entry(net.net_id).or_insert(seen);
+    }
+
+    if diagram.nets.len() != graph.nets.len() {
+        ok = false;
+        bad += 1;
+    }
+    for net in &graph.nets {
+        match diagram_members.get(&net.id) {
+            Some(members) => {
+                let expected: BTreeSet<u32> = net.port_ids.iter().copied().collect();
+                if members != &expected {
+                    ok = false;
+                    bad += 1;
+                }
+            }
+            None => {
                 ok = false;
                 bad += 1;
             }
@@ -451,6 +527,7 @@ pub fn verify_connectivity(graph: &PortGraph, diagram: &RoutedDiagram) -> Certif
         && placed_hierarchy_is_valid(&diagram.nodes)
         && graph_diagram_parents_agree(graph, diagram);
     let (ports_ok, bad_ports) = ports_and_nets_agree(graph, diagram);
+    let (nets_ok, bad_nets) = nets_agree(graph, diagram);
     let mut node_overlaps = count_node_overlaps(diagram, hierarchy_ok);
     if !hierarchy_ok && diagram.nodes.len() < 2 {
         node_overlaps = node_overlaps.saturating_add(1);
@@ -568,7 +645,7 @@ pub fn verify_connectivity(graph: &PortGraph, diagram: &RoutedDiagram) -> Certif
         }
     }
 
-    let mut missing_links = 0usize;
+    let mut missing_links = bad_nets;
     let mut unintended_shorts = 0usize;
     let mut root_owner: BTreeMap<usize, u32> = BTreeMap::new();
     for net in &graph.nets {
@@ -597,6 +674,7 @@ pub fn verify_connectivity(graph: &PortGraph, diagram: &RoutedDiagram) -> Certif
 
     let certified = hierarchy_ok
         && ports_ok
+        && nets_ok
         && missing_links == 0
         && unintended_shorts == 0
         && node_overlaps == 0

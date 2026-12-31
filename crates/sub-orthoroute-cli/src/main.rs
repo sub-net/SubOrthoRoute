@@ -183,7 +183,7 @@ fn main() {
             let diag = decode_sor1(&bytes).unwrap_or_else(|e| die(&e.to_string()));
             let cert = verify_routed_diagram(&diag);
             println!(
-                "{{\"version\":{},\"certified\":{},\"nodes\":{},\"ports\":{},\"nets\":{},\"segments\":{},\"vias\":{},\"tiles\":{},\"missing_links\":{},\"unintended_shorts\":{},\"wire_node_hits\":{}}}",
+                "{{\"version\":{},\"certified\":{},\"nodes\":{},\"ports\":{},\"nets\":{},\"segments\":{},\"vias\":{},\"tiles\":{},\"missing_links\":{},\"unintended_shorts\":{},\"node_overlaps\":{},\"illegal_shared_segments\":{},\"dangling_stubs\":{},\"wire_node_hits\":{}}}",
                 hdr.version,
                 cert.certified,
                 hdr.node_count,
@@ -194,6 +194,9 @@ fn main() {
                 hdr.tile_count,
                 cert.missing_links,
                 cert.unintended_shorts,
+                cert.node_overlaps,
+                cert.illegal_shared_segments,
+                cert.dangling_stubs,
                 cert.wire_node_hits
             );
             if !cert.certified {
