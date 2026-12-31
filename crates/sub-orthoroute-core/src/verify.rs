@@ -392,6 +392,31 @@ fn graph_diagram_parents_agree(graph: &PortGraph, diagram: &RoutedDiagram) -> bo
     true
 }
 
+/// Positive node sizes, and placed sizes at least as large as the original graph.
+/// Returns `(ok, offending_count)`.
+fn node_sizes_agree(graph: &PortGraph, diagram: &RoutedDiagram) -> (bool, usize) {
+    let mut bad = 0usize;
+    let mut specs: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
+    for spec in &graph.nodes {
+        if spec.width == 0 || spec.height == 0 {
+            bad += 1;
+        }
+        specs.entry(spec.id).or_insert((spec.width, spec.height));
+    }
+    for placed in &diagram.nodes {
+        if placed.w == 0 || placed.h == 0 {
+            bad += 1;
+            continue;
+        }
+        if let Some(&(width, height)) = specs.get(&placed.id) {
+            if placed.w < width || placed.h < height {
+                bad += 1;
+            }
+        }
+    }
+    (bad == 0, bad)
+}
+
 fn is_parent_flags(parent_idx: &[Option<usize>], hierarchy_ok: bool) -> Vec<bool> {
     let mut is_parent = vec![false; parent_idx.len()];
     if !hierarchy_ok {
@@ -585,9 +610,11 @@ pub fn verify_routed_diagram(diagram: &RoutedDiagram) -> CertificateReport {
 
 /// Verify all certificate invariants strictly from emitted geometry.
 pub fn verify_connectivity(graph: &PortGraph, diagram: &RoutedDiagram) -> CertificateReport {
+    let (sizes_ok, bad_sizes) = node_sizes_agree(graph, diagram);
     let hierarchy_ok = graph_hierarchy_is_valid(&graph.nodes)
         && placed_hierarchy_is_valid(&diagram.nodes)
-        && graph_diagram_parents_agree(graph, diagram);
+        && graph_diagram_parents_agree(graph, diagram)
+        && sizes_ok;
     let (ports_ok, bad_ports) = ports_and_nets_agree(graph, diagram);
     let (mut nets_ok, mut bad_nets) = nets_agree(graph, diagram);
     if routed_geometry_error(
@@ -604,6 +631,9 @@ pub fn verify_connectivity(graph: &PortGraph, diagram: &RoutedDiagram) -> Certif
     let mut node_overlaps = count_node_overlaps(diagram, hierarchy_ok);
     if !hierarchy_ok && diagram.nodes.len() < 2 {
         node_overlaps = node_overlaps.saturating_add(1);
+    }
+    if bad_sizes > 0 {
+        node_overlaps = node_overlaps.saturating_add(bad_sizes);
     }
     let illegal_shared = count_illegal_shared(diagram);
     let wire_node_hits = count_wire_node_hits(diagram, hierarchy_ok);
@@ -726,21 +756,16 @@ pub fn verify_connectivity(graph: &PortGraph, diagram: &RoutedDiagram) -> Certif
         if net.port_ids.len() < 2 {
             continue;
         }
-        let mut expected: Option<usize> = None;
         let mut net_roots_seen: BTreeSet<usize> = BTreeSet::new();
+        let mut missing_ports = 0usize;
         for &pid in &net.port_ids {
-            match (expected, port_roots.get(&pid).copied()) {
-                (None, Some(r)) => {
-                    expected = Some(r);
-                }
-                (Some(er), Some(r)) if r != er => missing_links += 1,
-                (_, None) => missing_links += 1,
-                _ => {}
-            }
             if let Some(&r) = port_roots.get(&pid) {
                 net_roots_seen.insert(r);
+            } else {
+                missing_ports += 1;
             }
         }
+        missing_links += (net_roots_seen.len() + missing_ports).saturating_sub(1);
         for r in net_roots_seen {
             if let Some(&prev_net) = root_owner.get(&r) {
                 if prev_net != net.id {

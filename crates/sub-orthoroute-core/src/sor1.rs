@@ -331,6 +331,9 @@ pub fn encode_sor1(d: &RoutedDiagram) -> Result<Vec<u8>, RouteError> {
     }
     for t in &d.pyramid.tiles {
         for &nid in &t.node_ids {
+            if !node_ids.contains(&nid) {
+                return Err(RouteError::InvalidGeometry);
+            }
             payload.extend_from_slice(&nid.to_le_bytes());
         }
     }

@@ -4,7 +4,7 @@ use sub_orthoroute_core::{
     crc32c, decode_sor1, encode_sor1, layout_and_route, try_build_tile_pyramid,
     verify_connectivity, verify_routed_diagram, NetSpec, NodeSpec, PlacedNode, PlacedPort,
     PortGraph, PortSpec, RouteError, RouteMode, RouteOptions, RoutedDiagram, RoutedNet, Side,
-    TilePyramid, Via, WireSegment, FLAG_CERTIFIED, MAX_ZOOM,
+    TilePyramid, TileRecord, Via, WireSegment, FLAG_CERTIFIED, MAX_ZOOM,
 };
 
 fn synth_graph(node_count: u32) -> PortGraph {
@@ -2335,5 +2335,309 @@ fn shortened_crossing_stub_diagnostics_ignore_port_order() {
         let (g, d) = shortened_crossing_stub(reverse);
         assert_shortened_stub_diagnostics(&verify_connectivity(&g, &d));
         assert_shortened_stub_diagnostics(&verify_routed_diagram(&d));
+    }
+}
+
+fn assert_uncertified_overlaps(cert: &sub_orthoroute_core::CertificateReport) {
+    assert!(!cert.certified, "{cert:?}");
+    assert!(cert.node_overlaps > 0, "{cert:?}");
+}
+
+#[test]
+fn shrunk_obstacle_fails_against_original_graph() {
+    let g = synth_graph(2);
+    let mut d = layout_and_route(&g, &RouteOptions::default()).unwrap();
+    assert!(verify_connectivity(&g, &d).certified);
+    let n = d.nodes.iter_mut().find(|n| n.id == 0).unwrap();
+    assert_eq!((n.w, n.h), (8, 6));
+    n.h = 1;
+
+    assert_uncertified_overlaps(&verify_connectivity(&g, &d));
+
+    let bytes = encode_sor1(&d).expect("height-1 node must still encode");
+    let decoded = decode_sor1(&bytes).expect("height-1 node must decode");
+    assert_uncertified_overlaps(&verify_connectivity(&g, &decoded));
+}
+
+fn portless_node_graph(width: u32, height: u32) -> PortGraph {
+    PortGraph {
+        nodes: vec![NodeSpec {
+            id: 0,
+            parent_id: u32::MAX,
+            width,
+            height,
+            kind: 0,
+            depth_priority: 1,
+        }],
+        ports: Vec::new(),
+        nets: Vec::new(),
+    }
+}
+
+fn portless_node_diagram(w: u32, h: u32) -> RoutedDiagram {
+    RoutedDiagram {
+        flags: 0,
+        route_mode: RouteMode::BusRail,
+        layer_count: 1,
+        tile_size_m: 1.0,
+        target_aspect_ratio: 0.0,
+        bounds_w: 16,
+        bounds_h: 16,
+        crossing_count: 0,
+        nodes: vec![PlacedNode {
+            id: 0,
+            parent_id: u32::MAX,
+            x: 0,
+            y: 0,
+            w,
+            h,
+            kind: 0,
+            rank_score: 0,
+        }],
+        ports: Vec::new(),
+        nets: Vec::new(),
+        segments: Vec::new(),
+        vias: Vec::new(),
+        cells: Vec::new(),
+        pyramid: TilePyramid {
+            max_zoom: 0,
+            tiles: Vec::new(),
+        },
+    }
+}
+
+#[test]
+fn zero_size_portless_node_fails_both_certifiers() {
+    let clean_g = portless_node_graph(8, 6);
+    let clean = portless_node_diagram(8, 6);
+    assert!(verify_connectivity(&clean_g, &clean).certified);
+    assert!(verify_routed_diagram(&clean).certified);
+
+    let zero_g = portless_node_graph(0, 6);
+    let zero_d = portless_node_diagram(0, 6);
+    assert_uncertified_overlaps(&verify_connectivity(&zero_g, &zero_d));
+    assert_uncertified_overlaps(&verify_connectivity(&clean_g, &zero_d));
+    assert_uncertified_overlaps(&verify_routed_diagram(&zero_d));
+
+    let zero_h = portless_node_diagram(8, 0);
+    assert_uncertified_overlaps(&verify_connectivity(&clean_g, &zero_h));
+    assert_uncertified_overlaps(&verify_routed_diagram(&zero_h));
+}
+
+#[test]
+fn encode_rejects_unknown_tile_node_id() {
+    let g = synth_graph(4);
+    let mut d = layout_and_route(&g, &RouteOptions::default()).unwrap();
+    encode_sor1(&d).unwrap();
+    if let Some(tile) = d
+        .pyramid
+        .tiles
+        .iter_mut()
+        .find(|tile| !tile.node_ids.is_empty())
+    {
+        tile.node_ids[0] = 99;
+    } else {
+        d.pyramid.tiles.push(TileRecord {
+            z: 0,
+            flags: 0,
+            tx: 0,
+            ty: 0,
+            node_ids: vec![99],
+        });
+    }
+    assert_eq!(encode_sor1(&d).unwrap_err(), RouteError::InvalidGeometry);
+}
+
+fn three_port_split_graph(port_ids: Vec<u32>) -> PortGraph {
+    PortGraph {
+        nodes: vec![
+            NodeSpec {
+                id: 0,
+                parent_id: u32::MAX,
+                width: 8,
+                height: 6,
+                kind: 0,
+                depth_priority: 1,
+            },
+            NodeSpec {
+                id: 1,
+                parent_id: u32::MAX,
+                width: 8,
+                height: 6,
+                kind: 0,
+                depth_priority: 1,
+            },
+            NodeSpec {
+                id: 2,
+                parent_id: u32::MAX,
+                width: 8,
+                height: 6,
+                kind: 0,
+                depth_priority: 1,
+            },
+        ],
+        ports: vec![
+            PortSpec {
+                id: 1,
+                node_id: 0,
+                side: Side::South,
+                offset: 4,
+                group_id: 1,
+                fixed_order: true,
+            },
+            PortSpec {
+                id: 2,
+                node_id: 1,
+                side: Side::South,
+                offset: 4,
+                group_id: 1,
+                fixed_order: true,
+            },
+            PortSpec {
+                id: 3,
+                node_id: 2,
+                side: Side::North,
+                offset: 4,
+                group_id: 1,
+                fixed_order: true,
+            },
+        ],
+        nets: vec![NetSpec {
+            id: 0,
+            port_ids,
+            kind: 0,
+            preferred_layer: 0,
+        }],
+    }
+}
+
+fn three_port_split_diagram(port_ids: Vec<u32>) -> RoutedDiagram {
+    RoutedDiagram {
+        flags: 0,
+        route_mode: RouteMode::BusRail,
+        layer_count: 1,
+        tile_size_m: 1.0,
+        target_aspect_ratio: 0.0,
+        bounds_w: 40,
+        bounds_h: 32,
+        crossing_count: 0,
+        nodes: vec![
+            PlacedNode {
+                id: 0,
+                parent_id: u32::MAX,
+                x: 0,
+                y: 0,
+                w: 8,
+                h: 6,
+                kind: 0,
+                rank_score: 0,
+            },
+            PlacedNode {
+                id: 1,
+                parent_id: u32::MAX,
+                x: 20,
+                y: 0,
+                w: 8,
+                h: 6,
+                kind: 0,
+                rank_score: 0,
+            },
+            PlacedNode {
+                id: 2,
+                parent_id: u32::MAX,
+                x: 20,
+                y: 20,
+                w: 8,
+                h: 6,
+                kind: 0,
+                rank_score: 0,
+            },
+        ],
+        ports: vec![
+            PlacedPort {
+                id: 1,
+                node_id: 0,
+                group_id: 1,
+                side: Side::South,
+                flags: 1,
+                offset: 4,
+                x: 4,
+                y: 6,
+            },
+            PlacedPort {
+                id: 2,
+                node_id: 1,
+                group_id: 1,
+                side: Side::South,
+                flags: 1,
+                offset: 4,
+                x: 24,
+                y: 6,
+            },
+            PlacedPort {
+                id: 3,
+                node_id: 2,
+                group_id: 1,
+                side: Side::North,
+                flags: 1,
+                offset: 4,
+                x: 24,
+                y: 20,
+            },
+        ],
+        nets: vec![RoutedNet {
+            net_id: 0,
+            kind: 0,
+            layer: 0,
+            seg_start: 0,
+            seg_count: 2,
+            port_ids,
+        }],
+        segments: vec![
+            WireSegment {
+                x0: 4,
+                y0: 6,
+                x1: 4,
+                y1: 10,
+                net_id: 0,
+                layer: 0,
+                flags: 0,
+            },
+            WireSegment {
+                x0: 24,
+                y0: 6,
+                x1: 24,
+                y1: 20,
+                net_id: 0,
+                layer: 0,
+                flags: 0,
+            },
+        ],
+        vias: Vec::new(),
+        cells: Vec::new(),
+        pyramid: TilePyramid {
+            max_zoom: 0,
+            tiles: Vec::new(),
+        },
+    }
+}
+
+fn assert_one_missing_link(cert: &sub_orthoroute_core::CertificateReport) {
+    assert_eq!(cert.missing_links, 1, "{cert:?}");
+    assert!(!cert.certified, "{cert:?}");
+}
+
+#[test]
+fn three_port_missing_links_ignore_port_order() {
+    for port_ids in [vec![1, 2, 3], vec![3, 2, 1]] {
+        let g = three_port_split_graph(port_ids.clone());
+        let d = three_port_split_diagram(port_ids);
+        assert_one_missing_link(&verify_connectivity(&g, &d));
+        assert_one_missing_link(&verify_routed_diagram(&d));
+
+        let bytes = encode_sor1(&d).expect("split 3-port net must encode");
+        let decoded = decode_sor1(&bytes).expect("split 3-port net must decode");
+        assert_one_missing_link(&verify_connectivity(&g, &decoded));
+        assert_one_missing_link(&verify_routed_diagram(&decoded));
     }
 }
