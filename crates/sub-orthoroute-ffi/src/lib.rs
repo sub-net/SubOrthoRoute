@@ -107,8 +107,19 @@ fn build_synthetic_chain(node_count: u32) -> PortGraph {
     PortGraph { nodes, ports, nets }
 }
 
+fn byte_ranges_overlap(a: *const u8, a_len: usize, b: *const u8, b_len: usize) -> bool {
+    if a_len == 0 || b_len == 0 {
+        return false;
+    }
+    let a0 = a as usize;
+    let b0 = b as usize;
+    let a1 = a0.saturating_add(a_len);
+    let b1 = b0.saturating_add(b_len);
+    a0 < b1 && b0 < a1
+}
+
 fn clear_out(out_sor1: *mut SubOrthoRouteBuf) {
-    if !out_sor1.is_null() {
+    if !out_sor1.is_null() && out_sor1.is_aligned() {
         unsafe {
             *out_sor1 = SubOrthoRouteBuf {
                 data: ptr::null_mut(),
@@ -135,12 +146,18 @@ pub unsafe extern "C" fn sub_orthoroute_solve(
     if out_sor1.is_null() {
         return set_err(SUB_ORTHOROUTE_ERR_NULL, "null out_sor1");
     }
-    clear_out(out_sor1);
-    if node_count == 0 || node_count > 10_000 {
-        return set_err(SUB_ORTHOROUTE_ERR_INVALID, "node_count out of range");
+    if !out_sor1.is_aligned() {
+        return set_err(SUB_ORTHOROUTE_ERR_INVALID, "unaligned out_sor1");
     }
     match catch_unwind(AssertUnwindSafe(|| {
-        let mode = RouteMode::from_u8(route_mode)?;
+        clear_out(out_sor1);
+        if node_count == 0 || node_count > 10_000 {
+            return Err((
+                SUB_ORTHOROUTE_ERR_INVALID,
+                "node_count out of range".to_string(),
+            ));
+        }
+        let mode = RouteMode::from_u8(route_mode).map_err(|e| (map_err(e), String::new()))?;
         let opts = RouteOptions {
             mode,
             layer_count,
@@ -148,21 +165,25 @@ pub unsafe extern "C" fn sub_orthoroute_solve(
             ..RouteOptions::default()
         };
         let graph = build_synthetic_chain(node_count);
-        let diagram = layout_and_route(&graph, &opts)?;
-        let bytes = encode_sor1(&diagram)?;
+        let diagram = layout_and_route(&graph, &opts).map_err(|e| (map_err(e), String::new()))?;
+        let bytes = encode_sor1(&diagram).map_err(|e| (map_err(e), String::new()))?;
         let boxed = bytes.into_boxed_slice();
         let len = boxed.len();
         let data = Box::into_raw(boxed) as *mut u8;
         *out_sor1 = SubOrthoRouteBuf { data, len };
-        Ok::<(), RouteError>(())
+        Ok::<(), (c_int, String)>(())
     })) {
         Ok(Ok(())) => clear_err(),
-        Ok(Err(e)) => {
-            clear_out(out_sor1);
-            map_err(e)
+        Ok(Err((code, msg))) => {
+            let _ = catch_unwind(AssertUnwindSafe(|| clear_out(out_sor1)));
+            if msg.is_empty() {
+                code
+            } else {
+                set_err(code, &msg)
+            }
         }
         Err(_) => {
-            clear_out(out_sor1);
+            let _ = catch_unwind(AssertUnwindSafe(|| clear_out(out_sor1)));
             set_err(SUB_ORTHOROUTE_ERR_PANIC, "panic in sub_orthoroute_solve")
         }
     }
@@ -181,10 +202,20 @@ pub unsafe extern "C" fn sub_orthoroute_verify(
     if sor1_bytes.is_null() || out_certified.is_null() {
         return set_err(SUB_ORTHOROUTE_ERR_NULL, "null pointer");
     }
-    unsafe {
-        *out_certified = 0;
+    if !out_certified.is_aligned() {
+        return set_err(SUB_ORTHOROUTE_ERR_INVALID, "unaligned out_certified");
+    }
+    if len > isize::MAX as usize {
+        return set_err(
+            SUB_ORTHOROUTE_ERR_INVALID,
+            "input length exceeds isize::MAX",
+        );
+    }
+    if byte_ranges_overlap(sor1_bytes, len, out_certified, core::mem::size_of::<u8>()) {
+        return set_err(SUB_ORTHOROUTE_ERR_INVALID, "overlapping buffers");
     }
     match catch_unwind(AssertUnwindSafe(|| {
+        *out_certified = 0;
         let bytes = slice::from_raw_parts(sor1_bytes, len);
         let diag = decode_sor1(bytes)?;
         let cert = verify_routed_diagram(&diag);
@@ -210,6 +241,22 @@ pub unsafe extern "C" fn sub_orthoroute_decode_sor1(
 ) -> c_int {
     if sor1_bytes.is_null() || out_nodes.is_null() || out_segments.is_null() {
         return set_err(SUB_ORTHOROUTE_ERR_NULL, "null pointer");
+    }
+    if !out_nodes.is_aligned() || !out_segments.is_aligned() {
+        return set_err(SUB_ORTHOROUTE_ERR_INVALID, "unaligned output pointer");
+    }
+    if len > isize::MAX as usize {
+        return set_err(
+            SUB_ORTHOROUTE_ERR_INVALID,
+            "input length exceeds isize::MAX",
+        );
+    }
+    let u32_size = core::mem::size_of::<u32>();
+    if byte_ranges_overlap(sor1_bytes, len, out_nodes.cast(), u32_size)
+        || byte_ranges_overlap(sor1_bytes, len, out_segments.cast(), u32_size)
+        || byte_ranges_overlap(out_nodes.cast(), u32_size, out_segments.cast(), u32_size)
+    {
+        return set_err(SUB_ORTHOROUTE_ERR_INVALID, "overlapping buffers");
     }
     match catch_unwind(AssertUnwindSafe(|| {
         let bytes = slice::from_raw_parts(sor1_bytes, len);

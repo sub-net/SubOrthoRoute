@@ -45,7 +45,7 @@ impl IntervalMap {
 
     fn slot(&self, x: i32, layer: u8) -> Option<usize> {
         let col = usize::try_from(i64::from(x) - self.first).ok()?;
-        if col >= self.slots.len() {
+        if self.layers == 0 || col >= self.slots.len() / self.layers {
             return None;
         }
         let i = col * self.layers + usize::from(layer);

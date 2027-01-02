@@ -21,9 +21,12 @@ enum Json {
     Obj(Vec<(String, Json)>),
 }
 
+const MAX_JSON_DEPTH: usize = 64;
+
 struct Parser<'a> {
     s: &'a [u8],
     i: usize,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -31,6 +34,7 @@ impl<'a> Parser<'a> {
         Self {
             s: src.as_bytes(),
             i: 0,
+            depth: 0,
         }
     }
     fn skip(&mut self) {
@@ -90,11 +94,21 @@ impl<'a> Parser<'a> {
             return Err("expected string");
         }
         let mut out = String::new();
+        let mut start = self.i;
         while let Some(c) = self.s.get(self.i).copied() {
-            self.i += 1;
             match c {
-                b'"' => return Ok(out),
+                b'"' => {
+                    let chunk = core::str::from_utf8(&self.s[start..self.i])
+                        .map_err(|_| "invalid utf-8")?;
+                    out.push_str(chunk);
+                    self.i += 1;
+                    return Ok(out);
+                }
                 b'\\' => {
+                    let chunk = core::str::from_utf8(&self.s[start..self.i])
+                        .map_err(|_| "invalid utf-8")?;
+                    out.push_str(chunk);
+                    self.i += 1;
                     let e = self.s.get(self.i).copied().ok_or("bad escape")?;
                     self.i += 1;
                     out.push(match e {
@@ -104,8 +118,9 @@ impl<'a> Parser<'a> {
                         b'r' => '\r',
                         _ => return Err("bad escape"),
                     });
+                    start = self.i;
                 }
-                _ => out.push(c as char),
+                _ => self.i += 1,
             }
         }
         Err("unterminated string")
@@ -160,58 +175,74 @@ impl<'a> Parser<'a> {
         Ok(Json::Num(n))
     }
     fn array(&mut self) -> Result<Json, &'static str> {
-        self.bump();
-        let mut items = Vec::new();
-        if self.peek() == Some(b']') {
-            self.i += 1;
-            return Ok(Json::Arr(items));
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err("json nesting too deep");
         }
-        loop {
-            items.push(self.value()?);
-            match self.peek() {
-                Some(b',') => {
-                    self.i += 1;
-                }
-                Some(b']') => {
-                    self.i += 1;
-                    return Ok(Json::Arr(items));
-                }
-                _ => return Err("bad array"),
+        self.depth += 1;
+        let res = (|| {
+            self.bump();
+            let mut items = Vec::new();
+            if self.peek() == Some(b']') {
+                self.i += 1;
+                return Ok(Json::Arr(items));
             }
-        }
+            loop {
+                items.push(self.value()?);
+                match self.peek() {
+                    Some(b',') => {
+                        self.i += 1;
+                    }
+                    Some(b']') => {
+                        self.i += 1;
+                        return Ok(Json::Arr(items));
+                    }
+                    _ => return Err("bad array"),
+                }
+            }
+        })();
+        self.depth -= 1;
+        res
     }
     fn object(&mut self) -> Result<Json, &'static str> {
-        self.bump();
-        let mut items = Vec::new();
-        if self.peek() == Some(b'}') {
-            self.i += 1;
-            return Ok(Json::Obj(items));
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err("json nesting too deep");
         }
-        loop {
-            let key = match self.value()? {
-                Json::Str(s) => s,
-                _ => return Err("object key must be a string"),
-            };
-            self.skip();
-            if self.s.get(self.i) != Some(&b':') {
-                return Err("expected colon");
+        self.depth += 1;
+        let res = (|| {
+            self.bump();
+            let mut items = Vec::new();
+            if self.peek() == Some(b'}') {
+                self.i += 1;
+                return Ok(Json::Obj(items));
             }
-            self.i += 1;
-            if items.iter().any(|(k, _)| k == &key) {
-                return Err("duplicate object key");
-            }
-            items.push((key, self.value()?));
-            match self.peek() {
-                Some(b',') => {
-                    self.i += 1;
+            loop {
+                let key = match self.value()? {
+                    Json::Str(s) => s,
+                    _ => return Err("object key must be a string"),
+                };
+                self.skip();
+                if self.s.get(self.i) != Some(&b':') {
+                    return Err("expected colon");
                 }
-                Some(b'}') => {
-                    self.i += 1;
-                    return Ok(Json::Obj(items));
+                self.i += 1;
+                if items.iter().any(|(k, _)| k == &key) {
+                    return Err("duplicate object key");
                 }
-                _ => return Err("bad object"),
+                items.push((key, self.value()?));
+                match self.peek() {
+                    Some(b',') => {
+                        self.i += 1;
+                    }
+                    Some(b'}') => {
+                        self.i += 1;
+                        return Ok(Json::Obj(items));
+                    }
+                    _ => return Err("bad object"),
+                }
             }
-        }
+        })();
+        self.depth -= 1;
+        res
     }
 }
 

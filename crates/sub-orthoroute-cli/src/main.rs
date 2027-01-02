@@ -1,15 +1,79 @@
 //! Command-line tool for `SubOrthoRoute` (`layout`, `route`, `verify`, `svg`, `tile-pyramid`, `bench`).
 
 use std::env;
+use std::ffi::OsString;
 use std::fs;
+use std::io::{Read, Write};
+use std::path::Path;
 use std::process;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use sub_orthoroute_core::{
     decode_sor1, encode_sor1, layout_and_route, parse_sor1_header, try_build_tile_pyramid,
     verify_connectivity, verify_routed_diagram, NetSpec, NodeSpec, PortGraph, PortSpec, RouteMode,
     RouteOptions, RoutedDiagram, Side, FLAG_CERTIFIED, MAX_ZOOM,
 };
+
+const MAX_CLI_NODES: u32 = 10_000;
+const MAX_CLI_INPUT_BYTES: usize = 256 * 1024 * 1024;
+
+fn read_bounded(path: &str, limit: usize) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    let max_read = (limit as u64).saturating_add(1);
+    fs::File::open(path)
+        .and_then(|f| f.take(max_read).read_to_end(&mut bytes))
+        .map_err(|e| format!("read {path}: {e}"))?;
+    if bytes.len() > limit {
+        return Err(format!("input too large (exceeds {limit} bytes)"));
+    }
+    Ok(bytes)
+}
+
+fn write_atomic(path: &str, bytes: &[u8]) -> Result<(), String> {
+    let dest = Path::new(path);
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = dest
+        .file_name()
+        .ok_or_else(|| format!("invalid output path: {path}"))?;
+    let pid = process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut tmp_path = None;
+    let mut file = None;
+    for attempt in 0..16u32 {
+        let mut tmp_name = OsString::from(".");
+        tmp_name.push(name);
+        tmp_name.push(format!(".{pid}.{nanos}.{attempt}.tmp"));
+        let candidate = parent.join(tmp_name);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => {
+                tmp_path = Some(candidate);
+                file = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("create temp file for {path}: {e}")),
+        }
+    }
+    let tmp = tmp_path.ok_or_else(|| format!("could not create unique temp file for {path}"))?;
+    let mut f = file.ok_or_else(|| format!("could not open temp file for {path}"))?;
+    let io_res = f.write_all(bytes).and_then(|()| f.sync_all());
+    drop(f);
+    if let Err(e) = io_res.and_then(|()| fs::rename(&tmp, dest)) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("write {path}: {e}"));
+    }
+    Ok(())
+}
 
 const SVG_SCALE: i64 = 10;
 const SVG_PAD: i64 = 2;
@@ -78,8 +142,12 @@ fn die(msg: &str) -> ! {
 }
 
 fn synth_graph(node_count: u32) -> PortGraph {
-    let mut nodes = Vec::with_capacity(node_count as usize);
-    let mut ports = Vec::with_capacity((node_count as usize) * 2);
+    if node_count == 0 || node_count > MAX_CLI_NODES {
+        die("nodes must be in 1..=10000");
+    }
+    let count = node_count as usize;
+    let mut nodes = Vec::with_capacity(count);
+    let mut ports = Vec::with_capacity(count * 2);
     let mut nets = Vec::with_capacity(node_count.saturating_sub(1) as usize);
     for i in 0..node_count {
         nodes.push(NodeSpec {
@@ -160,6 +228,9 @@ fn main() {
             if out.is_empty() {
                 usage();
             }
+            if n == 0 || n > MAX_CLI_NODES {
+                die("nodes must be in 1..=10000");
+            }
             let g = synth_graph(n);
             let opts = RouteOptions {
                 mode,
@@ -167,7 +238,7 @@ fn main() {
             };
             let diag = layout_and_route(&g, &opts).unwrap_or_else(|e| die(&e.to_string()));
             let bytes = encode_sor1(&diag).unwrap_or_else(|e| die(&e.to_string()));
-            fs::write(&out, &bytes).unwrap_or_else(|e| die(&e.to_string()));
+            write_atomic(&out, &bytes).unwrap_or_else(|e| die(&e));
             println!(
                 "wrote {out} ({} B, certified={})",
                 bytes.len(),
@@ -178,7 +249,7 @@ fn main() {
             if args.len() != 3 {
                 usage();
             }
-            let bytes = fs::read(&args[2]).unwrap_or_else(|e| die(&e.to_string()));
+            let bytes = read_bounded(&args[2], MAX_CLI_INPUT_BYTES).unwrap_or_else(|e| die(&e));
             let hdr = parse_sor1_header(&bytes).unwrap_or_else(|e| die(&e.to_string()));
             let diag = decode_sor1(&bytes).unwrap_or_else(|e| die(&e.to_string()));
             let cert = verify_routed_diagram(&diag);
@@ -223,10 +294,10 @@ fn main() {
             if in_path.is_empty() || out_path.is_empty() {
                 usage();
             }
-            let diag = decode_sor1(&fs::read(&in_path).unwrap_or_else(|e| die(&e.to_string())))
-                .unwrap_or_else(|e| die(&e.to_string()));
+            let bytes = read_bounded(&in_path, MAX_CLI_INPUT_BYTES).unwrap_or_else(|e| die(&e));
+            let diag = decode_sor1(&bytes).unwrap_or_else(|e| die(&e.to_string()));
             let svg = diagram_to_svg(&diag);
-            fs::write(&out_path, svg).unwrap_or_else(|e| die(&e.to_string()));
+            write_atomic(&out_path, svg.as_bytes()).unwrap_or_else(|e| die(&e));
             println!("wrote {out_path}");
         }
         "tile-pyramid" => {
@@ -249,8 +320,8 @@ fn main() {
             if max_zoom > MAX_ZOOM {
                 die("max_zoom must be < 64");
             }
-            let diag = decode_sor1(&fs::read(&args[2]).unwrap_or_else(|e| die(&e.to_string())))
-                .unwrap_or_else(|e| die(&e.to_string()));
+            let bytes = read_bounded(&args[2], MAX_CLI_INPUT_BYTES).unwrap_or_else(|e| die(&e));
+            let diag = decode_sor1(&bytes).unwrap_or_else(|e| die(&e.to_string()));
             let pyr =
                 try_build_tile_pyramid(&diag, max_zoom).unwrap_or_else(|e| die(&e.to_string()));
             println!(
